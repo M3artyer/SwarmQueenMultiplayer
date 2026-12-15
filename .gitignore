@@ -1,0 +1,17 @@
+.cache/
+artifacts/
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.log
+*.tmp
+*.zip
+
+# Local-only historical packages, captures and diagnostics
+/dist/
+/diag/
+
+# The user's duplicate review copy; the canonical plan has no suffix
+/docs/refactor-plan-0.2.0 (2).md
