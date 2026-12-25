@@ -1,35 +1,32 @@
 using System.Linq;
 using SwarmQueenMultiplayer.Core;
 using UnityEngine;
-using UnityEngine.EventSystems;
 using UnityEngine.UI;
+using static SwarmQueenMultiplayer.UI.MultiplayerUi;
 
 namespace SwarmQueenMultiplayer.UI
 {
     internal sealed class DebugOverlay : MonoBehaviour
     {
         private MultiplayerRuntime _runtime;
-        private GameObject _canvasObject;
-        private GameObject _eventSystemObject;
+        private GameObject _canvas;
+        private RectTransform _connectionTools;
+        private RectTransform _voteTools;
         private Text _status;
-        private Text _message;
+        private Text _activity;
+        private Text _error;
         private InputField _hostPort;
         private InputField _clientAddress;
         private InputField _clientPort;
-        private Button _startHost;
-        private Button _connect;
         private Button _disconnect;
         private Button _offline;
         private Button _pause;
         private Button _resume;
-        private Button _speed1;
-        private Button _speed2;
-        private Button _speed3;
+        private Button[] _speeds;
         private Button _accept;
         private Button _reject;
-        private bool _visible;
+        private string _validation;
         private float _nextRefresh;
-        private Font _font;
 
         private void Awake()
         {
@@ -38,13 +35,19 @@ namespace SwarmQueenMultiplayer.UI
 
         private void Update()
         {
-            if (Input.GetKeyDown(KeyCode.F8))
+            if (UnityEngine.Input.GetKeyDown(KeyCode.F8))
             {
-                EnsureBuilt();
-                _visible = !_visible;
-                _canvasObject.SetActive(_visible);
+                if (_canvas == null)
+                {
+                    EnsureBuilt();
+                }
+                else
+                {
+                    _canvas.SetActive(!_canvas.activeSelf);
+                }
+                _nextRefresh = 0f;
             }
-            if (!_visible || Time.unscaledTime < _nextRefresh)
+            if (_canvas == null || !_canvas.activeSelf || Time.unscaledTime < _nextRefresh)
             {
                 return;
             }
@@ -54,151 +57,112 @@ namespace SwarmQueenMultiplayer.UI
 
         private void EnsureBuilt()
         {
-            if (_canvasObject != null)
+            _canvas = Canvas("SwarmQueenMultiplayer.DebugUI", 32000);
+            var panel = Frame("Panel", _canvas.transform, 16, 16, 565, 560);
+            Label("Title", panel, 17, 10, 385, 42, 26, Gold, "联机调试");
+            Button("Close", panel, 444, 13, 102, 36, "关闭 · F8", () => _canvas.SetActive(false));
+            _status = Label("Status", panel, 18, 66, 528, 184, 16, Ink);
+            _status.alignment = TextAnchor.UpperLeft;
+            _activity = Label("Activity", panel, 18, 252, 528, 89, 15, Muted);
+            _activity.alignment = TextAnchor.UpperLeft;
+            _error = Label("Error", panel, 18, 343, 528, 46, 16, Warning);
+
+            _connectionTools = Rect("ConnectionTools", panel, 18, 396, 528, 144);
+            Label("Title", _connectionTools, 0, 0, 528, 27, 16, Gold, "调试连接");
+            _hostPort = Input("HostPort", _connectionTools, 0, 30, 114, "27015", 5);
+            Button("StartHost", _connectionTools, 124, 30, 174, 46, "开启调试房主", StartHost);
+            _clientAddress = Input("ClientAddress", _connectionTools, 0, 87, 192, "127.0.0.1", 15);
+            _clientPort = Input("ClientPort", _connectionTools, 202, 87, 100, "27015", 5);
+            Button("Connect", _connectionTools, 312, 87, 216, 46, "启动调试加入方", Connect);
+
+            _voteTools = Rect("VoteTools", panel, 18, 396, 528, 72);
+            Label("Title", _voteTools, 0, 0, 528, 27, 16, Gold, "时间控制");
+            _pause = Button("PauseVote", _voteTools, 0, 29, 90, 35, "暂停", () => _runtime.TimeControl.RequestPause(true));
+            _resume = Button("ResumeVote", _voteTools, 97, 29, 90, 35, "恢复", () => _runtime.TimeControl.RequestPause(false));
+            _speeds = new Button[3];
+            for (var i = 0; i < _speeds.Length; i++)
             {
-                return;
+                var index = i;
+                _speeds[index] = Button("Speed" + (index + 1), _voteTools, 194 + index * 57, 29, 52, 35, "",
+                    () => _runtime.TimeControl.RequestSpeed(index));
             }
-            _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            _canvasObject = new GameObject("SwarmQueenMultiplayer.DebugUI", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
-            DontDestroyOnLoad(_canvasObject);
-            var canvas = _canvasObject.GetComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 32000;
-            var scaler = _canvasObject.GetComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920, 1080);
-            var panel = CreateRect("Panel", _canvasObject.transform, 10, 10, 610, 700);
-            var background = panel.gameObject.AddComponent<Image>();
-            background.color = new Color(0.025f, 0.035f, 0.055f, 0.96f);
-            _status = CreateText("Status", panel, 16, 12, 578, 260, 15, Color.white);
-            _hostPort = CreateInput("HostPort", panel, 16, 280, 130, "27015");
-            _startHost = CreateButton("StartHost", panel, 156, 280, 130, "Start Host", () => _runtime.StartHost(ParsePort(_hostPort.text)));
-            _clientAddress = CreateInput("ClientAddress", panel, 16, 318, 180, "127.0.0.1");
-            _clientPort = CreateInput("ClientPort", panel, 206, 318, 80, "27015");
-            _connect = CreateButton("Connect", panel, 296, 318, 130, "Connect", () => _runtime.StartClient(_clientAddress.text, ParsePort(_clientPort.text)));
-            _disconnect = CreateButton("Disconnect", panel, 436, 280, 140, "Disconnect", _runtime.StopSession);
-            _offline = CreateButton("Offline", panel, 436, 318, 140, "Return Offline", _runtime.ReturnOffline);
-            _pause = CreateButton("PauseVote", panel, 16, 374, 130, "Vote Pause", () => _runtime.TimeControl.RequestPause(true));
-            _resume = CreateButton("ResumeVote", panel, 156, 374, 130, "Vote Resume", () => _runtime.TimeControl.RequestPause(false));
-            _speed1 = CreateButton("Speed1", panel, 296, 374, 82, "1x", () => _runtime.TimeControl.RequestSpeed(0));
-            _speed2 = CreateButton("Speed2", panel, 388, 374, 82, "2x", () => _runtime.TimeControl.RequestSpeed(1));
-            _speed3 = CreateButton("Speed3", panel, 480, 374, 82, "3x", () => _runtime.TimeControl.RequestSpeed(2));
-            _accept = CreateButton("AcceptVote", panel, 156, 420, 140, "Accept", _runtime.TimeControl.AcceptPending);
-            _reject = CreateButton("RejectVote", panel, 306, 420, 140, "Reject", _runtime.TimeControl.RejectPending);
-            _message = CreateText("Message", panel, 16, 470, 578, 190, 14, new Color(1f, 0.85f, 0.45f));
-            CreateText("Hint", panel, 16, 664, 578, 24, 13, Color.gray).text = "F8: show/hide  |  Host = left  |  Client = right";
-            if (FindObjectOfType<EventSystem>() == null)
-            {
-                _eventSystemObject = new GameObject("SwarmQueenMultiplayer.EventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
-                DontDestroyOnLoad(_eventSystemObject);
-            }
+            _accept = Button("AcceptVote", _voteTools, 365, 29, 77, 35, "同意", _runtime.TimeControl.AcceptPending);
+            _reject = Button("RejectVote", _voteTools, 450, 29, 77, 35, "拒绝", _runtime.TimeControl.RejectPending);
+            _disconnect = Button("Disconnect", panel, 18, 493, 154, 40, "断开连接", _runtime.StopSession);
+            _offline = Button("Offline", panel, 182, 493, 154, 40, "返回单机", _runtime.ReturnOffline);
         }
 
         private void Refresh()
         {
+            EnsureEvents();
             var peer = _runtime.Peer;
-            _status.text =
-                $"Mode: {SessionContext.Mode}   State: {SessionContext.ConnectionState}   Phase: {SessionContext.Phase}\n" +
-                $"Match: {SessionContext.MatchId}   Map: {SessionContext.MapId}\n" +
-                $"Player: {SessionContext.LocalPlayerId}   Side: {(SessionContext.LocalPlayerId == 1 ? "Left" : "Right")}\n" +
-                $"Scene ready: local={SessionContext.LocalSceneReady} remote={SessionContext.RemoteSceneReady}   Level: {Global.level}\n" +
-                $"Gate: {SceneCoordinator.LastGateReason ?? "ok"}\n" +
-                $"Entities: {_runtime.Registry.Count}   RTT: {(peer == null ? 0 : peer.RttMilliseconds):F0} ms\n" +
-                $"Reliable pending: {(peer == null ? 0 : peer.PendingReliableCount)}   Retransmit: {(peer == null ? 0 : peer.RetransmitCount)}\n" +
-                $"Nectar: Host={_runtime.Production.Ledger.Host.Nectar:F0} Client={_runtime.Production.Ledger.Client.Nectar:F0}\n" +
-                $"Live units: Host={_runtime.Production.Ledger.Host.LiveUnits.Values.Sum()} Client={_runtime.Production.Ledger.Client.LiveUnits.Values.Sum()}\n" +
-                $"Time scale: {_runtime.TimeControl.CurrentTimeScale:F1}   Production: {_runtime.Production.LastMessage}\n" +
-                $"Vote: {VoteText()}   Match winner: {(_runtime.Combat.MatchEnded ? _runtime.Combat.WinnerPlayerId.ToString() : "none")}";
-            _message.text = !string.IsNullOrEmpty(_runtime.LastError) ? _runtime.LastError :
-                !string.IsNullOrEmpty(_runtime.Skills.LastMessage) ? _runtime.Skills.LastMessage : _runtime.TimeControl.LastMessage;
-            var offline = !SessionContext.IsMultiplayer;
-            var connected = SessionContext.ConnectionState == ConnectionState.Connected;
-            _startHost.gameObject.SetActive(offline);
-            _hostPort.gameObject.SetActive(offline);
-            _connect.gameObject.SetActive(offline);
-            _clientAddress.gameObject.SetActive(offline);
-            _clientPort.gameObject.SetActive(offline);
-            _disconnect.gameObject.SetActive(!offline && connected);
-            _offline.gameObject.SetActive(!offline);
-            var canVote = connected && !_runtime.Combat.MatchEnded && _runtime.TimeControl.Pending == null;
-            _pause.interactable = canVote;
-            _resume.interactable = canVote;
-            _speed1.interactable = canVote;
-            _speed2.interactable = canVote;
-            _speed3.interactable = canVote;
-            _accept.interactable = connected && _runtime.TimeControl.CanAccept;
-            _reject.interactable = connected && _runtime.TimeControl.Pending != null;
-        }
-
-        private string VoteText()
-        {
+            var ledger = _runtime.Production.Ledger;
+            var player = SessionContext.LocalPlayerId;
+            var side = player == 1 ? "左" : player == 2 ? "右" : "—";
             var vote = _runtime.TimeControl.Pending;
-            return vote == null ? "none" : $"#{vote.RequestId} by P{vote.InitiatorId}, speed={vote.SpeedIndex + 1}, paused={vote.Paused}";
+            var winner = _runtime.Combat.MatchEnded ? "P" + _runtime.Combat.WinnerPlayerId : "—";
+            _status.text = $"{SessionContext.Mode}  /  {SessionContext.ConnectionState}  /  {SessionContext.Phase}\n" +
+                $"对局 {SessionContext.MatchId}   地图 {SessionContext.MapId}   玩家 P{player} · {side}方\n" +
+                $"场景就绪   本机 {SessionContext.LocalSceneReady}   对手 {SessionContext.RemoteSceneReady}\n" +
+                $"实体 {_runtime.Registry.Count}   延迟 {peer?.RttMilliseconds ?? 0:F0} ms\n" +
+                $"待确认 {peer?.PendingReliableCount ?? 0}   重传 {peer?.RetransmitCount ?? 0}\n" +
+                $"左方   花蜜 {ledger.Host.Nectar:F0}   单位 {ledger.Host.LiveUnits.Values.Sum()}\n" +
+                $"右方   花蜜 {ledger.Client.Nectar:F0}   单位 {ledger.Client.LiveUnits.Values.Sum()}\n" +
+                $"速度 {_runtime.TimeControl.CurrentTimeScale:0.##}×   投票 {(vote == null ? "—" : $"#{vote.RequestId} P{vote.InitiatorId}")}   获胜 {winner}";
+            _activity.text = $"场景门控  {SceneCoordinator.LastGateReason ?? "—"}\n" +
+                $"生产  {_runtime.Production.LastMessage ?? "—"}\n" +
+                $"技能  {_runtime.Skills.LastMessage ?? "—"}   时间  {_runtime.TimeControl.LastMessage ?? "—"}";
+            _error.text = _validation ?? FriendlyError(_runtime.LastError);
+            var online = SessionContext.IsMultiplayer;
+            var connected = peer != null && peer.IsConnected;
+            _connectionTools.gameObject.SetActive(!online);
+            _voteTools.gameObject.SetActive(SessionContext.IsMatchActive);
+            _disconnect.gameObject.SetActive(online && connected);
+            _offline.gameObject.SetActive(online);
+            var canVote = SessionContext.IsSceneReady && !_runtime.Combat.MatchEnded && vote == null;
+            _pause.interactable = _resume.interactable = canVote;
+            var values = UnitControl.GameSpeedValues;
+            for (var i = 0; i < _speeds.Length; i++)
+            {
+                var available = values != null && i < values.Count;
+                _speeds[i].gameObject.SetActive(available);
+                _speeds[i].interactable = canVote && available;
+                if (available)
+                {
+                    _speeds[i].GetComponentInChildren<Text>().text = $"{values[i]:0.##}×";
+                }
+            }
+            _accept.interactable = connected && _runtime.TimeControl.CanAccept;
+            _reject.interactable = connected && vote != null;
         }
 
-        private static int ParsePort(string value)
+        private void StartHost()
         {
-            return int.TryParse(value, out var port) ? port : 0;
+            if (!TryPort(_hostPort.text, out var port))
+            {
+                _validation = "监听端口须在 1 到 65535 之间。";
+                return;
+            }
+            _validation = null;
+            _runtime.StartHost(port);
         }
 
-        private RectTransform CreateRect(string name, Transform parent, float x, float y, float width, float height)
+        private void Connect()
         {
-            var rect = new GameObject(name, typeof(RectTransform)).GetComponent<RectTransform>();
-            rect.SetParent(parent, false);
-            rect.anchorMin = new Vector2(0, 1);
-            rect.anchorMax = new Vector2(0, 1);
-            rect.pivot = new Vector2(0, 1);
-            rect.anchoredPosition = new Vector2(x, -y);
-            rect.sizeDelta = new Vector2(width, height);
-            return rect;
-        }
-
-        private Text CreateText(string name, Transform parent, float x, float y, float width, float height, int size, Color color)
-        {
-            var rect = CreateRect(name, parent, x, y, width, height);
-            var text = rect.gameObject.AddComponent<Text>();
-            text.font = _font;
-            text.fontSize = size;
-            text.color = color;
-            text.horizontalOverflow = HorizontalWrapMode.Wrap;
-            text.verticalOverflow = VerticalWrapMode.Truncate;
-            return text;
-        }
-
-        private InputField CreateInput(string name, Transform parent, float x, float y, float width, string value)
-        {
-            var rect = CreateRect(name, parent, x, y, width, 30);
-            var image = rect.gameObject.AddComponent<Image>();
-            image.color = new Color(0.12f, 0.15f, 0.2f, 1f);
-            var text = CreateText(name + "Text", rect, 6, 2, width - 12, 26, 15, Color.white);
-            var input = rect.gameObject.AddComponent<InputField>();
-            input.targetGraphic = image;
-            input.textComponent = text;
-            input.text = value;
-            return input;
-        }
-
-        private Button CreateButton(string name, Transform parent, float x, float y, float width, string label, UnityEngine.Events.UnityAction action)
-        {
-            var rect = CreateRect(name, parent, x, y, width, 30);
-            var image = rect.gameObject.AddComponent<Image>();
-            image.color = new Color(0.16f, 0.28f, 0.42f, 1f);
-            var button = rect.gameObject.AddComponent<Button>();
-            button.targetGraphic = image;
-            button.onClick.AddListener(action);
-            CreateText(name + "Label", rect, 4, 4, width - 8, 24, 14, Color.white).text = label;
-            return button;
+            if (!TryAddress(_clientAddress.text, out var address) || !TryPort(_clientPort.text, out var port))
+            {
+                _validation = "请输入有效的 IPv4 地址与 1 到 65535 之间的端口。";
+                return;
+            }
+            _validation = null;
+            _runtime.StartClient(address.ToString(), port);
         }
 
         private void OnDestroy()
         {
-            if (_canvasObject != null)
+            if (_canvas != null)
             {
-                Destroy(_canvasObject);
-            }
-            if (_eventSystemObject != null)
-            {
-                Destroy(_eventSystemObject);
+                Destroy(_canvas);
             }
         }
     }

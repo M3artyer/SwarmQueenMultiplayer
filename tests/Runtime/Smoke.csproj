@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>SqmpSmoke</AssemblyName>
+    <Managed>$(GameDir)\SwarmQueen_Mutation_Data\Managed</Managed>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="BepInEx" HintPath="$(GameDir)\BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="$(Managed)\UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(Managed)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(Managed)\UnityEngine.UI.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(Managed)\UnityEngine.UIModule.dll" Private="false" />
+    <Reference Include="Assembly-CSharp" HintPath="$(Managed)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="SwarmQueenMultiplayer" HintPath="../../src/SwarmQueenMultiplayer/artifacts/build/SwarmQueenMultiplayer.dll" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckGameReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(GameDir)' == ''" Text="请设置 GameDir 环境变量或使用 -p:GameDir 指定游戏目录。" />
+    <Error Condition="!Exists('$(GameDir)\SwarmQueen_Mutation_Data\Managed\Assembly-CSharp.dll')" Text="GameDir 下缺少游戏 Managed 程序集。" />
+    <Error Condition="!Exists('$(GameDir)\BepInEx\core\BepInEx.dll') Or !Exists('$(GameDir)\BepInEx\core\0Harmony.dll')" Text="请检查游戏目录下的 BepInEx 5 与 HarmonyX。" />
+  </Target>
+</Project>

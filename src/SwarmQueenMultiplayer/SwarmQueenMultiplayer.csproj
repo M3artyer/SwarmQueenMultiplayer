@@ -4,8 +4,7 @@
     <LangVersion>8.0</LangVersion>
     <AssemblyName>SwarmQueenMultiplayer</AssemblyName>
     <RootNamespace>SwarmQueenMultiplayer</RootNamespace>
-    <Version>0.2.0</Version>
-    <GameDir Condition="'$(GameDir)' == ''">D:\Games\SwarmQueen_MutationBeta2.0.0-PC端</GameDir>
+    <Version>0.3.1</Version>
     <BepInExDir>$(GameDir)\BepInEx</BepInExDir>
     <ManagedDir>$(GameDir)\SwarmQueen_Mutation_Data\Managed</ManagedDir>
     <OutputPath>artifacts\build\</OutputPath>
@@ -26,4 +25,9 @@
     <Reference Include="BepInEx"><HintPath>$(BepInExDir)\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(BepInExDir)\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
+  <Target Name="CheckGameReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(GameDir)' == ''" Text="请设置 GameDir 环境变量或使用 -p:GameDir 指定游戏目录。" />
+    <Error Condition="!Exists('$(GameDir)\SwarmQueen_Mutation_Data\Managed\Assembly-CSharp.dll')" Text="GameDir 下缺少游戏 Managed 程序集。" />
+    <Error Condition="!Exists('$(GameDir)\BepInEx\core\BepInEx.dll') Or !Exists('$(GameDir)\BepInEx\core\0Harmony.dll')" Text="请检查游戏目录下的 BepInEx 5 与 HarmonyX。" />
+  </Target>
 </Project>

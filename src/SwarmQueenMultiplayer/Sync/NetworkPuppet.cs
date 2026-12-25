@@ -25,6 +25,7 @@ namespace SwarmQueenMultiplayer.Sync
 
         internal void Configure(int entityId, UnitController.UnitData unit, QueenUnit queen)
         {
+            RestoreSimulation();
             EntityId = entityId;
             IsDead = false;
             _hasPosition = false;
@@ -169,12 +170,13 @@ namespace SwarmQueenMultiplayer.Sync
             }
         }
 
-        private void OnDestroy()
+        internal void RestoreSimulation()
         {
             if (_body != null)
             {
                 _body.simulated = _bodyWasSimulated;
             }
+            _body = null;
             if (_colliders != null)
             {
                 for (var i = 0; i < _colliders.Length; i++)
@@ -185,6 +187,13 @@ namespace SwarmQueenMultiplayer.Sync
                     }
                 }
             }
+            _colliders = null;
+            _colliderStates = null;
+        }
+
+        private void OnDestroy()
+        {
+            RestoreSimulation();
         }
 
         private void Update()
@@ -201,7 +210,7 @@ namespace SwarmQueenMultiplayer.Sync
                     PlayMoveAnimation();
                 }
             }
-            if (!_hasPosition)
+            if (!_hasPosition || _interpolation >= 1f)
             {
                 return;
             }

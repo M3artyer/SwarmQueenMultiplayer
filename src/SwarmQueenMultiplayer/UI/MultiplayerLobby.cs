@@ -1,32 +1,43 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using SwarmQueenMultiplayer.Core;
-using SwarmQueenMultiplayer.Network;
 using UnityEngine;
-using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
+using static SwarmQueenMultiplayer.UI.MultiplayerUi;
 
 namespace SwarmQueenMultiplayer.UI
 {
     internal sealed class MultiplayerLobby : MonoBehaviour
     {
-        private static readonly Color PanelColor = new Color(0.035f, 0.043f, 0.04f, 0.97f);
-        private static readonly Color InputColor = new Color(0.02f, 0.025f, 0.023f, 1f);
-        private static readonly Color Muted = new Color(0.66f, 0.69f, 0.66f, 1f);
-
         private MultiplayerRuntime _runtime;
-        private GameObject _canvasObject;
-        private GameObject _eventSystemObject;
-        private Font _font;
+        private GameObject _canvas;
         private Sprite _buttonSprite;
         private Image.Type _buttonImageType;
+        private RectTransform _setup;
+        private RectTransform _room;
         private Text _status;
+        private Text _roomStatus;
+        private Text _hostLabel;
+        private Text _guestLabel;
+        private Text _addressLabel;
         private Text _message;
         private InputField _hostPort;
         private InputField _clientAddress;
         private InputField _clientPort;
-        private Button _createHost;
-        private Button _connect;
         private Button _startMatch;
+        private Button _switchAddress;
+        private Button _copyAddress;
+        private Text _leaveLabel;
+        private string _localMessage;
+        private string _targetAddress;
+        private string[] _hostAddresses = Array.Empty<string>();
+        private int _hostAddressIndex;
         private float _nextRefresh;
+        private bool _reopenAfterFailure;
 
         private void Awake()
         {
@@ -35,18 +46,27 @@ namespace SwarmQueenMultiplayer.UI
 
         private void Update()
         {
-            if (_canvasObject == null || !_canvasObject.activeSelf)
+            if (_canvas == null)
             {
                 return;
             }
-            if (SessionContext.Phase == MatchPhase.Loading || SessionContext.Phase == MatchPhase.Playing || SessionContext.Phase == MatchPhase.Ended)
+            if (SessionContext.IsMatchActive)
             {
-                Hide();
+                if (SessionContext.Phase == MatchPhase.Playing || SessionContext.Phase == MatchPhase.Ended)
+                {
+                    _reopenAfterFailure = false;
+                }
+                _canvas.SetActive(false);
                 return;
             }
-            if (Time.unscaledTime >= _nextRefresh)
+            if (!_canvas.activeSelf && _reopenAfterFailure && !SessionContext.IsMultiplayer &&
+                !string.IsNullOrEmpty(_runtime.LastError) && SceneManager.GetActiveScene().name == "Map")
             {
-                _nextRefresh = Time.unscaledTime + 0.2f;
+                Show();
+            }
+            if (_canvas.activeSelf && Time.unscaledTime >= _nextRefresh)
+            {
+                _nextRefresh = Time.unscaledTime + 0.15f;
                 Refresh();
             }
         }
@@ -64,29 +84,24 @@ namespace SwarmQueenMultiplayer.UI
                 return;
             }
             var sourceText = startButton.GetComponentInChildren<Text>();
-            if (sourceText != null && sourceText.font != null)
-            {
-                _font = sourceText.font;
-            }
-            EnsureFont();
+            UseGameFont(sourceText == null ? null : sourceText.font);
             ResolveNativeButtonStyle(startButton);
-            var entry = new GameObject("SwarmQueenMultiplayer.DlcEntry", typeof(RectTransform), typeof(Image), typeof(Button));
+            var entry = Button("SwarmQueenMultiplayer.DlcEntry", parent, 0, 0, 258, 72, "DLC：对战", Show, true);
             var rect = entry.GetComponent<RectTransform>();
-            rect.SetParent(parent, false);
             rect.anchorMin = source.anchorMin;
             rect.anchorMax = source.anchorMax;
             rect.pivot = source.pivot;
-            rect.anchoredPosition = source.anchoredPosition + new Vector2(0f, -105f);
-            rect.sizeDelta = new Vector2(258f, 72f);
-            rect.localScale = Vector3.one;
-            var image = entry.GetComponent<Image>();
-            ApplyNativeButton(image);
-            var button = entry.GetComponent<Button>();
-            button.targetGraphic = image;
-            button.onClick.AddListener(Show);
-            var label = CreateText("Label", rect, 0f, 2f, 258f, 62f, 23, Color.white);
-            label.alignment = TextAnchor.MiddleCenter;
-            label.text = "DLC：对战";
+            rect.anchoredPosition = source.anchoredPosition + new Vector2(0, -105);
+            var label = entry.GetComponentInChildren<Text>();
+            label.fontSize = 23;
+            if (_buttonSprite != null)
+            {
+                var image = entry.GetComponent<Image>();
+                image.sprite = _buttonSprite;
+                image.type = _buttonImageType;
+                image.color = Color.white;
+                label.color = Color.white;
+            }
             MultiplayerPlugin.Log?.LogInfo($"DLC menu entry created; nativeSprite={(_buttonSprite == null ? "none" : _buttonSprite.name)}.");
         }
 
@@ -98,13 +113,10 @@ namespace SwarmQueenMultiplayer.UI
                 foreach (var button in canvas.GetComponentsInChildren<Button>(true))
                 {
                     var text = button.GetComponentInChildren<Text>();
-                    if (text == null || text.text.Trim() != "设置")
-                    {
-                        continue;
-                    }
                     var image = button.GetComponent<Image>();
-                    if (image != null && image.sprite != null)
+                    if (text != null && text.text.Trim() == "设置" && image != null && image.sprite != null)
                     {
+                        UseGameFont(text.font);
                         _buttonSprite = image.sprite;
                         _buttonImageType = image.type;
                         return;
@@ -112,218 +124,256 @@ namespace SwarmQueenMultiplayer.UI
                 }
             }
             var fallback = startButton.GetComponent<Image>();
-            if (fallback != null && fallback.sprite != null)
+            if (fallback != null)
             {
                 _buttonSprite = fallback.sprite;
                 _buttonImageType = fallback.type;
             }
         }
 
-        private void ApplyNativeButton(Image image)
-        {
-            image.color = Color.white;
-            if (_buttonSprite != null)
-            {
-                image.sprite = _buttonSprite;
-                image.type = _buttonImageType;
-            }
-            else
-            {
-                image.color = new Color(0.08f, 0.1f, 0.09f, 0.98f);
-            }
-        }
-
         private void Show()
         {
             EnsureBuilt();
-            _canvasObject.SetActive(true);
+            _canvas.SetActive(true);
+            _localMessage = null;
+            _reopenAfterFailure = false;
             Refresh();
-        }
-
-        private void Hide()
-        {
-            if (_canvasObject != null)
-            {
-                _canvasObject.SetActive(false);
-            }
         }
 
         private void Leave()
         {
-            MultiplayerPlugin.Log?.LogInfo("Lobby leave requested.");
-            Hide();
+            _reopenAfterFailure = false;
             _runtime.ReturnOffline();
-        }
-
-        private void EnsureFont()
-        {
-            if (_font == null)
-            {
-                _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            }
+            _canvas.SetActive(false);
         }
 
         private void EnsureBuilt()
         {
-            if (_canvasObject != null)
+            if (_canvas != null)
             {
                 return;
             }
-            EnsureFont();
-            _canvasObject = new GameObject("SwarmQueenMultiplayer.LobbyUI", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
-            DontDestroyOnLoad(_canvasObject);
-            var canvas = _canvasObject.GetComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 31000;
-            var scaler = _canvasObject.GetComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920f, 1080f);
+            _canvas = Canvas("SwarmQueenMultiplayer.LobbyUI", 31000);
+            Backdrop(_canvas.transform);
+            var panel = Center(Frame("Panel", _canvas.transform, 0, 0, 910, 542));
+            Label("Title", panel, 36, 22, 560, 52, 38, Gold, "DLC：对战");
+            Label("Mode", panel, 38, 78, 400, 32, 18, Muted, "双人遭遇战 · 同机或局域网");
+            Button("Close", panel, 826, 30, 46, 46, "×", Leave);
+            Fill(Rect("Divider", panel, 36, 128, 838, 1), Border);
+            _status = Label("Status", panel, 484, 76, 388, 34, 20, Ink);
+            _status.alignment = TextAnchor.MiddleRight;
+            _setup = Rect("Setup", panel, 36, 152, 838, 258);
+            BuildSetup();
+            _room = Rect("Room", panel, 36, 152, 838, 258);
+            BuildRoom();
+            _message = Label("Message", panel, 38, 423, 834, 36, 17, Warning);
+            _startMatch = Button("StartMatch", panel, 650, 475, 224, 44, "开始对战", StartMatch, true);
+            _leaveLabel = Button("Leave", panel, 460, 475, 174, 44, "返回主菜单", LeaveOrCancelRoom).GetComponentInChildren<Text>();
+        }
 
-            var backdrop = CreateRect("Backdrop", _canvasObject.transform, 0f, 0f, 1920f, 1080f);
-            Center(backdrop);
-            backdrop.gameObject.AddComponent<Image>().color = new Color(0.01f, 0.015f, 0.012f, 0.58f);
+        private void BuildSetup()
+        {
+            var host = Rect("HostCard", _setup, 0, 0, 406, 255);
+            Fill(host, Card);
+            Label("Title", host, 22, 15, 360, 36, 25, Ink, "创建房间");
+            Label("PortLabel", host, 22, 77, 360, 27, 16, Muted, "监听端口");
+            _hostPort = Input("HostPort", host, 22, 108, 362, "27015", 5);
+            Button("CreateHost", host, 22, 183, 362, 46, "创建房间", CreateHost, true);
 
-            var panel = CreateRect("Panel", _canvasObject.transform, 0f, 0f, 780f, 600f);
-            Center(panel);
-            panel.localScale = Vector3.one;
-            panel.gameObject.AddComponent<Image>().color = PanelColor;
+            var guest = Rect("GuestCard", _setup, 424, 0, 414, 255);
+            Fill(guest, Card);
+            Label("Title", guest, 22, 15, 270, 36, 25, Ink, "加入房间");
+            Button("PasteAddress", guest, 284, 16, 108, 34, "粘贴地址", PasteAddress);
+            Label("AddressLabel", guest, 22, 77, 235, 27, 16, Muted, "房主 IPv4 地址");
+            Label("PortLabel", guest, 280, 77, 112, 27, 16, Muted, "端口");
+            _clientAddress = Input("ClientAddress", guest, 22, 108, 238, "127.0.0.1", 15);
+            _clientPort = Input("ClientPort", guest, 280, 108, 112, "27015", 5);
+            Button("Connect", guest, 22, 183, 370, 46, "加入房间", Connect, true);
+        }
 
-            var title = CreateText("Title", panel, 30f, 24f, 620f, 50f, 34, Color.white);
-            title.text = "DLC：对战";
-            CreateButton("Close", panel, 680f, 22f, 64f, "×", Leave);
-            var subtitle = CreateText("Subtitle", panel, 32f, 78f, 716f, 26f, 16, Muted);
-            subtitle.text = "双人 1v1 · 固定遭遇战 · 房主权威";
+        private void BuildRoom()
+        {
+            var host = Rect("HostCard", _room, 0, 0, 406, 104);
+            Fill(host, Card);
+            Label("Title", host, 22, 10, 360, 32, 22, Gold, "房主 · 左方虫群");
+            _hostLabel = Label("HostStatus", host, 22, 47, 360, 32, 17, Ink);
 
-            _status = CreateText("Status", panel, 32f, 126f, 716f, 86f, 18, Color.white);
+            var guest = Rect("GuestCard", _room, 424, 0, 414, 104);
+            Fill(guest, Card);
+            Label("Title", guest, 22, 10, 370, 32, 22, Gold, "加入方 · 右方虫群");
+            _guestLabel = Label("GuestStatus", guest, 22, 47, 370, 32, 17, Ink);
 
-            CreateText("HostTitle", panel, 32f, 232f, 220f, 30f, 21, Color.white).text = "创建对战";
-            CreateText("HostHint", panel, 254f, 236f, 490f, 26f, 15, Muted).text = "设置监听端口，等待加入方连接";
-            _hostPort = CreateInput("HostPort", panel, 32f, 274f, 190f, "27015");
-            _createHost = CreateButton("CreateHost", panel, 450f, 274f, 250f, "创建对战", () => _runtime.StartHost(ParsePort(_hostPort.text), false));
+            var connection = Rect("Connection", _room, 0, 122, 838, 133);
+            Fill(connection, Card);
+            _roomStatus = Label("RoomStatus", connection, 22, 12, 794, 37, 21, Ink);
+            _addressLabel = Label("ShareAddress", connection, 22, 56, 490, 52, 18, Muted);
+            _switchAddress = Button("SwitchAddress", connection, 522, 62, 138, 40, "切换地址", SwitchAddress);
+            _copyAddress = Button("CopyAddress", connection, 678, 62, 138, 40, "复制地址", CopyAddress, true);
+        }
 
-            CreateText("ClientTitle", panel, 32f, 354f, 220f, 30f, 21, Color.white).text = "加入对战";
-            CreateText("ClientHint", panel, 254f, 358f, 490f, 26f, 15, Muted).text = "输入房主 IPv4；同机使用 127.0.0.1";
-            _clientAddress = CreateInput("ClientAddress", panel, 32f, 396f, 264f, "127.0.0.1");
-            _clientPort = CreateInput("ClientPort", panel, 312f, 396f, 126f, "27015");
-            _connect = CreateButton("Connect", panel, 454f, 396f, 250f, "加入对战", () => _runtime.StartClient(_clientAddress.text, ParsePort(_clientPort.text), false));
-
-            _startMatch = CreateButton("StartMatch", panel, 32f, 488f, 350f, "开始对战", StartMatch);
-            CreateButton("Leave", panel, 402f, 488f, 350f, "退出大厅", Leave);
-            _message = CreateText("Message", panel, 32f, 552f, 716f, 30f, 15, new Color(0.95f, 0.75f, 0.48f, 1f));
-            if (FindObjectOfType<EventSystem>() == null)
+        private void CreateHost()
+        {
+            if (!TryPort(_hostPort.text, out var port))
             {
-                _eventSystemObject = new GameObject("SwarmQueenMultiplayer.LobbyEventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
-                DontDestroyOnLoad(_eventSystemObject);
+                _localMessage = "监听端口须在 1 到 65535 之间。";
             }
+            else
+            {
+                _localMessage = null;
+                if (_runtime.StartHost(port, false))
+                {
+                    _reopenAfterFailure = true;
+                    _hostAddressIndex = 0;
+                    _hostAddresses = GetHostAddresses(port);
+                }
+            }
+            Refresh();
+        }
+
+        private void Connect()
+        {
+            if (!TryAddress(_clientAddress.text, out var address))
+            {
+                _localMessage = "请输入有效的房主 IPv4 地址。";
+            }
+            else if (!TryPort(_clientPort.text, out var port))
+            {
+                _localMessage = "房主端口须在 1 到 65535 之间。";
+            }
+            else
+            {
+                _localMessage = null;
+                _targetAddress = $"{address}:{port}";
+                _reopenAfterFailure = _runtime.StartClient(address.ToString(), port, false);
+            }
+            Refresh();
+        }
+
+        private void PasteAddress()
+        {
+            if (!WindowsClipboard.TryRead(out var value))
+            {
+                _localMessage = "无法读取剪贴板，请重试或手动输入。";
+                Refresh();
+                return;
+            }
+            var parts = value.Split(':');
+            if (parts.Length > 2 || !TryAddress(parts[0], out var address) ||
+                (parts.Length == 2 && !TryPort(parts[1], out _)))
+            {
+                _localMessage = "剪贴板中没有有效的 IPv4 地址或 IPv4:端口。";
+            }
+            else
+            {
+                _clientAddress.text = address.ToString();
+                if (parts.Length == 2)
+                {
+                    _clientPort.text = parts[1].Trim();
+                }
+                _localMessage = null;
+            }
+            Refresh();
+        }
+
+        private void SwitchAddress()
+        {
+            _hostAddressIndex = (_hostAddressIndex + 1) % _hostAddresses.Length;
+            _localMessage = null;
+            Refresh();
+        }
+
+        private void CopyAddress()
+        {
+            _localMessage = WindowsClipboard.TryWrite(_hostAddresses[_hostAddressIndex]) ? "已复制房间地址。" :
+                "无法写入剪贴板，请重试或手动发送地址。";
+            Refresh();
+        }
+
+        private static string[] GetHostAddresses(int port)
+        {
+            var addresses = new SortedSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (adapter.OperationalStatus != OperationalStatus.Up)
+                    {
+                        continue;
+                    }
+                    foreach (var entry in adapter.GetIPProperties().UnicastAddresses)
+                    {
+                        if (entry.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(entry.Address))
+                        {
+                            addresses.Add($"{entry.Address}:{port}");
+                        }
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                MultiplayerPlugin.Log?.LogWarning("Cannot enumerate local IPv4 addresses: " + exception.Message);
+            }
+            var result = new List<string>(addresses) { $"127.0.0.1:{port}" };
+            return result.ToArray();
         }
 
         private void StartMatch()
         {
             if (_runtime.StartMultiplayerMatch())
             {
-                Hide();
+                _canvas.SetActive(false);
+                return;
             }
             Refresh();
         }
 
-        private void Refresh()
+        private void LeaveOrCancelRoom()
         {
-            if (_status == null)
+            if (!RoomActive)
             {
+                Leave();
                 return;
             }
-            var peer = _runtime.Peer;
-            var role = SessionContext.Mode == SessionMode.Host ? "房主" : SessionContext.Mode == SessionMode.Client ? "加入方" : "未连接";
-            var connection = SessionContext.ConnectionState == ConnectionState.Connected ? "已连接" :
-                SessionContext.ConnectionState == ConnectionState.Listening ? "等待加入" :
-                SessionContext.ConnectionState == ConnectionState.Connecting ? "正在连接" : "离线";
-            _status.text = $"身份：{role}    状态：{connection}\n" +
-                (peer != null && peer.IsConnected ? $"网络延迟：{peer.RttMilliseconds:F0} ms\n连接正常，可以由房主开始对战。" : "请选择创建对战或加入对战。");
-            _message.text = string.IsNullOrEmpty(_runtime.LastError) ? _runtime.Production.LastMessage : _runtime.LastError;
-            var offline = !SessionContext.IsMultiplayer;
-            _createHost.gameObject.SetActive(offline);
-            _hostPort.gameObject.SetActive(offline);
-            _connect.gameObject.SetActive(offline);
-            _clientAddress.gameObject.SetActive(offline);
-            _clientPort.gameObject.SetActive(offline);
-            _startMatch.gameObject.SetActive(SessionContext.IsAuthority && SessionContext.Phase == MatchPhase.Lobby);
-            _startMatch.interactable = peer != null && peer.IsConnected;
+            _reopenAfterFailure = false;
+            _runtime.ReturnOffline();
+            _localMessage = "已离开房间。";
+            Refresh();
         }
 
-        private static int ParsePort(string value)
-        {
-            return int.TryParse(value, out var port) ? port : 0;
-        }
+        private static bool RoomActive => SessionContext.IsMultiplayer && SessionContext.ConnectionState != ConnectionState.Faulted &&
+            SessionContext.ConnectionState != ConnectionState.Disconnected;
 
-        private static void Center(RectTransform rect)
+        private void Refresh()
         {
-            rect.anchorMin = new Vector2(0.5f, 0.5f);
-            rect.anchorMax = new Vector2(0.5f, 0.5f);
-            rect.pivot = new Vector2(0.5f, 0.5f);
-            rect.anchoredPosition = Vector2.zero;
-        }
-
-        private static RectTransform CreateRect(string name, Transform parent, float x, float y, float width, float height)
-        {
-            var rect = new GameObject(name, typeof(RectTransform)).GetComponent<RectTransform>();
-            rect.SetParent(parent, false);
-            rect.anchorMin = new Vector2(0f, 1f);
-            rect.anchorMax = new Vector2(0f, 1f);
-            rect.pivot = new Vector2(0f, 1f);
-            rect.anchoredPosition = new Vector2(x, -y);
-            rect.sizeDelta = new Vector2(width, height);
-            return rect;
-        }
-
-        private Text CreateText(string name, Transform parent, float x, float y, float width, float height, int size, Color color)
-        {
-            var rect = CreateRect(name, parent, x, y, width, height);
-            var text = rect.gameObject.AddComponent<Text>();
-            text.font = _font;
-            text.fontSize = size;
-            text.color = color;
-            text.horizontalOverflow = HorizontalWrapMode.Wrap;
-            text.verticalOverflow = VerticalWrapMode.Truncate;
-            text.raycastTarget = false;
-            return text;
-        }
-
-        private InputField CreateInput(string name, Transform parent, float x, float y, float width, string value)
-        {
-            var rect = CreateRect(name, parent, x, y, width, 44f);
-            var image = rect.gameObject.AddComponent<Image>();
-            image.color = InputColor;
-            var text = CreateText(name + "Text", rect, 10f, 3f, width - 20f, 36f, 18, Color.white);
-            var input = rect.gameObject.AddComponent<InputField>();
-            input.targetGraphic = image;
-            input.textComponent = text;
-            input.text = value;
-            return input;
-        }
-
-        private Button CreateButton(string name, Transform parent, float x, float y, float width, string label, UnityEngine.Events.UnityAction action)
-        {
-            var rect = CreateRect(name, parent, x, y, width, 46f);
-            var image = rect.gameObject.AddComponent<Image>();
-            ApplyNativeButton(image);
-            var button = rect.gameObject.AddComponent<Button>();
-            button.targetGraphic = image;
-            button.onClick.AddListener(action);
-            var text = CreateText(name + "Label", rect, 8f, 2f, width - 16f, 40f, 20, Color.white);
-            text.alignment = TextAnchor.MiddleCenter;
-            text.text = label;
-            return button;
+            EnsureEvents();
+            var connected = SessionContext.ConnectionState == ConnectionState.Connected;
+            var roomActive = RoomActive;
+            var hosting = roomActive && SessionContext.IsAuthority;
+            var canShare = hosting && _hostAddresses.Length > 0;
+            _setup.gameObject.SetActive(!roomActive);
+            _room.gameObject.SetActive(roomActive);
+            _status.text = connected ? "已连接" : hosting ? "等待加入" : roomActive ? "正在连接" : "未连接";
+            _status.color = roomActive ? Gold : Muted;
+            _hostLabel.text = hosting ? "你 · 已就绪" : connected ? "对手 · 已连接" : "等待连接房主";
+            _guestLabel.text = roomActive && !hosting ? connected ? "你 · 已就绪" : "你 · 正在连接" : connected ? "对手 · 已连接" : "等待加入方";
+            var rtt = _runtime.Peer?.RttMilliseconds ?? 0;
+            _roomStatus.text = connected ? $"延迟 {rtt:F0} ms · {(hosting ? "可以开始对战" : "等待房主开始")}" :
+                hosting ? "请将房间地址发给你的对手" : "正在等待房主响应…";
+            _addressLabel.text = canShare ? $"房间地址  {_hostAddresses[_hostAddressIndex]}" : $"目标地址  {_targetAddress}";
+            _switchAddress.gameObject.SetActive(canShare && _hostAddresses.Length > 1);
+            _copyAddress.gameObject.SetActive(canShare);
+            _startMatch.interactable = connected;
+            _startMatch.gameObject.SetActive(hosting);
+            _leaveLabel.text = roomActive ? "离开房间" : "返回主菜单";
+            _message.text = _localMessage ?? FriendlyError(_runtime.LastError);
+            _message.color = _localMessage == "已复制房间地址。" || _localMessage == "已离开房间。" ? Muted : Warning;
         }
 
         private void OnDestroy()
         {
-            if (_canvasObject != null)
+            if (_canvas != null)
             {
-                Destroy(_canvasObject);
-            }
-            if (_eventSystemObject != null)
-            {
-                Destroy(_eventSystemObject);
+                Destroy(_canvas);
             }
         }
     }

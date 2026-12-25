@@ -103,20 +103,27 @@ namespace SwarmQueenMultiplayer.Core
                     return;
                 }
 
-                _remoteReadyAt = Time.time + NeurotoxinCooldown;
-                _runtime.Production.Ledger.Client.Nectar -= NeurotoxinCost;
-                _runtime.Production.ApplyHostDisplay();
                 PlayRightAnimation(queenAi);
                 try
                 {
                     _executingRemote = true;
                     show.SpawnAndMoveDirectly(new Vector2(80f, 4.8f), target, false, 12f, 1f);
                 }
+                catch (Exception exception)
+                {
+                    MultiplayerPlugin.Log.LogError(exception);
+                    SendSkillRejected(requestId, skillId, 2);
+                    return;
+                }
                 finally
                 {
+                    // The original cast debits its static display field. Only the ledger settles the cost.
                     _executingRemote = false;
+                    _runtime.Production.ApplyHostDisplay();
                 }
-                _runtime.Production.Ledger.Client.Nectar = Queen_E_AI.Nectar;
+                _remoteReadyAt = Time.time + NeurotoxinCooldown;
+                _runtime.Production.Ledger.Client.Nectar -= NeurotoxinCost;
+                _runtime.Production.ApplyHostDisplay();
                 _runtime.Production.BroadcastEconomy();
                 BroadcastRemoteEffect(target, false);
                 LastMessage = $"Right neurotoxin accepted (#{requestId}).";
@@ -178,9 +185,13 @@ namespace SwarmQueenMultiplayer.Core
             }
         }
 
+        internal bool CanCastLeft => SessionContext.IsSceneReady && !_runtime.Combat.MatchEnded &&
+            _runtime.Production.Ledger.Host.Nectar >= NeurotoxinCost;
+
         internal void CompleteHostLeftCast(Vector2 target)
         {
-            _runtime.Production.Ledger.Host.Nectar = GameEconomy.NectarNum;
+            _runtime.Production.Ledger.Host.Nectar -= NeurotoxinCost;
+            _runtime.Production.ApplyHostDisplay();
             _runtime.Production.BroadcastEconomy();
             BroadcastRemoteEffect(target, true);
         }

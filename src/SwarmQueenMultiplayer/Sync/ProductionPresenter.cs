@@ -20,6 +20,8 @@ namespace SwarmQueenMultiplayer.Sync
 
         private readonly MultiplayerRuntime _runtime;
         private readonly Dictionary<int, GameObject> _eggs = new Dictionary<int, GameObject>();
+        private readonly HashSet<int> _activeIds = new HashSet<int>();
+        private readonly List<int> _removedIds = new List<int>();
         private Image _progress;
 
         internal ProductionPresenter(MultiplayerRuntime runtime)
@@ -58,18 +60,31 @@ namespace SwarmQueenMultiplayer.Sync
                 return;
             }
             ApplyMirror();
-            var entries = _runtime.Production.LocalProduction.ToArray();
-            var activeIds = new HashSet<int>(entries.Select(item => item.RequestId));
-            foreach (var pair in _eggs.ToArray())
+            var entries = _runtime.Production.LocalProduction;
+            if (entries.Count == 0 && _eggs.Count == 0 && _progress == null)
             {
-                if (activeIds.Contains(pair.Key) && pair.Value != null)
-                {
-                    continue;
-                }
-                RemoveEgg(egg, pair.Key, pair.Value);
+                return;
             }
-            foreach (var entry in entries)
+            _activeIds.Clear();
+            for (var i = 0; i < entries.Count; i++)
             {
+                _activeIds.Add(entries[i].RequestId);
+            }
+            _removedIds.Clear();
+            foreach (var pair in _eggs)
+            {
+                if (!_activeIds.Contains(pair.Key) || pair.Value == null)
+                {
+                    _removedIds.Add(pair.Key);
+                }
+            }
+            foreach (var id in _removedIds)
+            {
+                RemoveEgg(egg, id, _eggs[id]);
+            }
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
                 if (_eggs.TryGetValue(entry.RequestId, out var existing) && existing != null)
                 {
                     continue;
@@ -81,7 +96,7 @@ namespace SwarmQueenMultiplayer.Sync
                     _eggs[entry.RequestId] = created;
                 }
             }
-            var current = entries.FirstOrDefault();
+            var current = entries.Count == 0 ? null : entries[0];
             if (current == null || !_eggs.TryGetValue(current.RequestId, out var currentEgg) || currentEgg == null)
             {
                 ClearProgress(egg);

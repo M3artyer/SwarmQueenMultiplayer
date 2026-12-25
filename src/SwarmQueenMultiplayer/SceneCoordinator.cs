@@ -45,7 +45,7 @@ namespace SwarmQueenMultiplayer
 
         internal void Tick()
         {
-            if (!SessionContext.IsMatchActive)
+            if (_baselineSent || !SessionContext.IsMatchActive)
             {
                 return;
             }
@@ -67,7 +67,8 @@ namespace SwarmQueenMultiplayer
             {
                 LastGateReason = null;
                 LogGate($"scene gate satisfied (level={Global.level}, queens={UnitController.Instance.allQueens.Count})");
-            }            if (SessionContext.IsAuthority)
+            }
+            if (SessionContext.IsAuthority && !SessionContext.LocalSceneReady)
             {
                 RegisterExistingHostEntities();
             }
@@ -75,17 +76,21 @@ namespace SwarmQueenMultiplayer
             {
                 _runtime.MarkLocalSceneReady();
             }
-            if (!SessionContext.IsSceneReady || _baselineSent)
+            if (!SessionContext.IsSceneReady)
             {
                 return;
             }
+            LogGate($"Both scenes ready, match={SessionContext.MatchId}.");
             _baselineSent = true;
             if (SessionContext.IsAuthority)
             {
                 _runtime.Production.ApplyHostDisplay();
                 foreach (var record in _runtime.Registry.Records.OrderBy(item => item.EntityId).ToArray())
                 {
-                    _runtime.BroadcastSpawn(record.EntityId);
+                    if (!record.IsDead)
+                    {
+                        _runtime.BroadcastSpawn(record.EntityId);
+                    }
                 }
             }
             _runtime.Production.BroadcastEconomy();

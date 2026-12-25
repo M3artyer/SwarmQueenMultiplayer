@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using SwarmQueenMultiplayer.Core;
@@ -15,14 +16,19 @@ namespace SwarmQueenMultiplayer
             internal bool Accepted;
             internal CustomUnit UnitType;
             internal SpawnRejectionReason Reason;
-            internal ProductionEntry Entry;
         }
 
+        private const int RejectionHistoryLimit = 256;
+        private static readonly CustomUnit[] UnitTypes = (CustomUnit[])Enum.GetValues(typeof(CustomUnit));
         private readonly MultiplayerRuntime _runtime;
         private readonly AuthoritativeProductionQueue _authorityQueue = new AuthoritativeProductionQueue();
         private readonly List<ProductionEntry> _replicated = new List<ProductionEntry>();
-        private readonly Dictionary<long, RemoteRequestResult> _requests = new Dictionary<long, RemoteRequestResult>();
+        private readonly Dictionary<int, RemoteRequestResult> _remoteRejections = new Dictionary<int, RemoteRequestResult>();
+        private readonly Queue<int> _remoteRejectionOrder = new Queue<int>();
         private readonly ProductionPresenter _presenter;
+        private ProductionEntry _startingHatch;
+        private ProductionEntry _advancingHatch;
+        private int _highestRemoteRequestId;
         private int _nextRequestId;
         private uint _economyRevision;
         private uint _lastEconomyRevision;
@@ -34,14 +40,17 @@ namespace SwarmQueenMultiplayer
             _runtime = runtime;
             _presenter = new ProductionPresenter(runtime);
             _authorityQueue.WorldHatchRequested += BeginWorldHatch;
+            _authorityQueue.WorldHatchTimedOut += entry => AbortHatch(entry, "World hatch timed out.");
         }
 
         internal EconomyLedger Ledger { get; } = new EconomyLedger();
         internal string LastMessage { get; private set; }
 
-        internal IEnumerable<ProductionEntry> LocalProduction => SessionContext.IsAuthority
+        internal IReadOnlyList<ProductionEntry> LocalProduction => SessionContext.IsAuthority
             ? _authorityQueue.ForPlayer(SessionContext.LocalPlayerId)
-            : _replicated.Where(item => item.OwnerId == SessionContext.LocalPlayerId);
+            : _replicated;
+
+        internal event Action<SpawnRejectionReason> Rejected;
 
         internal void ResetSession()
         {
@@ -49,7 +58,11 @@ namespace SwarmQueenMultiplayer
             Ledger.Reset();
             _authorityQueue.Clear();
             _replicated.Clear();
-            _requests.Clear();
+            _remoteRejections.Clear();
+            _remoteRejectionOrder.Clear();
+            _startingHatch = null;
+            _advancingHatch = null;
+            _highestRemoteRequestId = 0;
             _nextRequestId = 0;
             _economyRevision = 0;
             _lastEconomyRevision = 0;
@@ -73,7 +86,7 @@ namespace SwarmQueenMultiplayer
             if (Time.unscaledTime >= _nextProgressAt)
             {
                 _nextProgressAt = Time.unscaledTime + 0.1f;
-                BroadcastProgress(1);
+                // The remote HUD only renders the client's active order.
                 BroadcastProgress(2);
             }
         }
@@ -98,6 +111,7 @@ namespace SwarmQueenMultiplayer
             if (!SessionContext.IsMatchActive || !SessionContext.LocalSceneReady || _runtime.Combat.MatchEnded)
             {
                 LastMessage = "Waiting for the multiplayer match to be ready.";
+                Rejected?.Invoke(SpawnRejectionReason.NotReady);
                 return;
             }
             var requestId = ++_nextRequestId;
@@ -108,6 +122,7 @@ namespace SwarmQueenMultiplayer
                 if (!result.Accepted)
                 {
                     LastMessage = $"Request #{requestId} {unitType}: {result.Reason}";
+                    Rejected?.Invoke(result.Reason);
                 }
                 return;
             }
@@ -136,23 +151,30 @@ namespace SwarmQueenMultiplayer
                 var requestId = reader.ReadInt32();
                 var unitType = (CustomUnit)reader.ReadInt32();
                 PacketReader.RequireEnd(reader);
-                if (_requests.TryGetValue(Key(2, requestId), out var previous))
+                if (requestId <= 0)
                 {
-                    if (previous.Accepted && _authorityQueue.Find(2, requestId) != null)
+                    SendRejection(requestId, unitType, SpawnRejectionReason.ProductionQueue);
+                    return;
+                }
+                if (requestId <= _highestRemoteRequestId)
+                {
+                    BroadcastEconomy();
+                    var active = _authorityQueue.Find(2, requestId);
+                    if (active != null)
                     {
-                        SendAccepted(previous.Entry);
+                        SendAccepted(active);
                     }
-                    else
+                    else if (_remoteRejections.TryGetValue(requestId, out var previous))
                     {
                         SendRejection(requestId, previous.UnitType, previous.Reason);
                     }
-                    BroadcastEconomy();
                     return;
                 }
+                _highestRemoteRequestId = requestId;
                 var result = AcceptRequest(2, requestId, unitType);
                 if (!result.Accepted)
                 {
-                    SendRejection(requestId, unitType, result.Reason);
+                    RememberRemoteRejection(requestId, result);
                 }
             }
         }
@@ -171,29 +193,47 @@ namespace SwarmQueenMultiplayer
                 PacketReader.RequireEnd(reader);
                 _replicated.RemoveAll(item => item.OwnerId == SessionContext.LocalPlayerId && item.RequestId == requestId);
                 LastMessage = $"Request #{requestId} {unitType}: {reason}";
+                Rejected?.Invoke(reason);
                 MultiplayerPlugin.Log?.LogInfo($"spawn rejected: request #{requestId} {unitType} reason={reason}; no local queue was created.");
                 _presenter.SyncVisuals();
             }
         }
 
-        internal int GetRequestIdForHostUnit(UnitController.UnitData unit)
+        internal ProductionEntry GetWorldHatchForHostUnit(UnitController.UnitData unit)
         {
-            return _authorityQueue.MatchWorldHatch(unit)?.RequestId ?? 0;
+            var entry = _advancingHatch;
+            return _authorityQueue.IsCurrentWorldHatch(entry) && entry.OwnerId == (unit.friendly ? 1 : 2) &&
+                entry.UnitType == unit.unitType ? entry : null;
         }
 
-        internal void HandleHostUnitCreated(UnitController.UnitData unit)
+        internal IEnumerator AttachWorldHatch(IEnumerator original)
+        {
+            var entry = _startingHatch;
+            if (entry == null || entry.HatchAttached || original == null)
+            {
+                return original;
+            }
+            entry.HatchAttached = true;
+            return AdvanceWorldHatch(original, entry);
+        }
+
+        internal void HandleHostUnitCreated(UnitController.UnitData unit, ProductionEntry hatch)
         {
             if (!SessionContext.IsAuthority || unit == null)
             {
                 return;
             }
-            var entry = _authorityQueue.MatchWorldHatch(unit);
-            if (entry != null)
+            var player = Ledger.ForPlayer(unit.friendly ? 1 : 2);
+            if (_authorityQueue.Complete(hatch))
             {
-                _authorityQueue.Complete(entry);
-                LastMessage = $"Produced {unit.unitType} (#{entry.RequestId}).";
+                player.CompleteProduction(unit.unitType);
+                LastMessage = $"Produced {unit.unitType} (#{hatch.RequestId}).";
             }
-            MarkProduced(unit.friendly ? 1 : 2, unit.unitType);
+            else
+            {
+                player.MarkProduced(unit.unitType);
+            }
+            BroadcastEconomy();
             _presenter.SyncVisuals();
         }
 
@@ -205,17 +245,6 @@ namespace SwarmQueenMultiplayer
             }
             _replicated.RemoveAll(item => item.OwnerId == data.OwnerId && item.RequestId == data.RequestId);
             _presenter.SyncVisuals();
-        }
-
-        internal void MarkProduced(int ownerId, CustomUnit unitType)
-        {
-            if (!SessionContext.IsAuthority)
-            {
-                return;
-            }
-            Ledger.ForPlayer(ownerId).MarkProduced(unitType);
-            ApplyHostDisplay();
-            BroadcastEconomy();
         }
 
         internal void MarkDied(int ownerId, CustomUnit unitType)
@@ -280,7 +309,6 @@ namespace SwarmQueenMultiplayer
                 CopyCounts(host, Ledger.Host);
                 CopyCounts(client, Ledger.Client);
                 _presenter.ApplyMirror();
-                LastMessage = $"Economic state confirmed for request #{Ledger.Client.LastRequestId}.";
                 if (_economyLogs < 8)
                 {
                     _economyLogs++;
@@ -304,27 +332,28 @@ namespace SwarmQueenMultiplayer
             {
                 var player = Ledger.ForPlayer(ownerId);
                 var stats = UnitConfigManager.GetConfig(unitType).GetBaseStats();
+                var totalSeconds = ProductionSeconds(player, unitType);
                 var entry = new ProductionEntry
                 {
                     OwnerId = ownerId,
                     RequestId = requestId,
                     UnitType = unitType,
-                    TotalSeconds = ProductionSeconds(player, unitType),
-                    RemainingSeconds = ProductionSeconds(player, unitType),
+                    Cost = stats.cost,
+                    TotalSeconds = totalSeconds,
+                    RemainingSeconds = totalSeconds,
                     State = ProductionEntryState.Queued
                 };
-                player.Nectar -= stats.cost;
+                player.Nectar -= entry.Cost;
                 player.MarkAccepted(unitType);
                 player.LastRequestId = requestId;
                 _authorityQueue.Add(entry);
-                result = new RemoteRequestResult { Accepted = true, UnitType = unitType, Entry = entry };
+                result = new RemoteRequestResult { Accepted = true, UnitType = unitType };
                 LastMessage = $"Accepted {unitType} (#{requestId}) for player {ownerId}.";
                 MultiplayerPlugin.Log?.LogInfo($"production accepted: owner={ownerId} request={requestId} type={unitType} nectar={player.Nectar} total={entry.TotalSeconds}.");
                 SendAccepted(entry);
                 BroadcastEconomy();
                 _presenter.SyncVisuals();
             }
-            _requests[Key(ownerId, requestId)] = result;
             return result;
         }
 
@@ -332,17 +361,99 @@ namespace SwarmQueenMultiplayer
         {
             var config = UnitConfigManager.GetConfig(entry.UnitType);
             var hatchedEgg = HatchedEgg.Instance;
-            var queenAi = UnityEngine.Object.FindObjectOfType<Queen_E_AI>();
-            if (config == null || hatchedEgg == null || queenAi == null)
+            var friendly = entry.OwnerId == 1;
+            var queenAi = friendly ? null : UnityEngine.Object.FindObjectOfType<Queen_E_AI>();
+            var stats = config?.GetBaseStats();
+            if (stats == null || hatchedEgg == null || UnitController.Instance == null ||
+                (friendly ? EggController.Instance == null : queenAi == null))
             {
-                MultiplayerPlugin.Log?.LogError($"Cannot hatch authoritative request #{entry.RequestId}: scene objects are missing.");
+                CancelHatch(entry, "Required scene objects or unit configuration are missing.");
                 return;
             }
-            var friendly = entry.OwnerId == 1;
             var spawn = friendly ? EggController.Queenpos : (Vector3)queenAi.Queenpos;
             var target = friendly ? new Vector3(-6f, 2.31f, 0f) : new Vector3(76.31f, 0.85f, 0f);
-            MultiplayerPlugin.Log?.LogInfo($"world hatch started: owner={entry.OwnerId} request={entry.RequestId} type={entry.UnitType}.");
-            hatchedEgg.CreateEgg(spawn, target, entry.UnitType, config.GetBaseStats(), config.GetAttacks(), friendly);
+            _startingHatch = entry;
+            try
+            {
+                hatchedEgg.CreateEgg(spawn, target, entry.UnitType, stats, config.GetAttacks(), friendly);
+            }
+            catch (Exception exception)
+            {
+                AbortHatch(entry, exception.Message);
+                return;
+            }
+            finally
+            {
+                _startingHatch = null;
+            }
+            if (!entry.HatchAttached)
+            {
+                AbortHatch(entry, "Could not attach the authoritative hatch to its coroutine.");
+            }
+        }
+
+        private IEnumerator AdvanceWorldHatch(IEnumerator original, ProductionEntry entry)
+        {
+            while (_authorityQueue.IsCurrentWorldHatch(entry) && !_runtime.Combat.MatchEnded)
+            {
+                bool hasNext;
+                object yielded;
+                _advancingHatch = entry;
+                try
+                {
+                    hasNext = original.MoveNext();
+                    yielded = hasNext ? original.Current : null;
+                }
+                catch (Exception exception)
+                {
+                    AbortHatch(entry, exception.Message);
+                    yield break;
+                }
+                finally
+                {
+                    _advancingHatch = null;
+                }
+                if (!hasNext)
+                {
+                    if (_authorityQueue.IsCurrentWorldHatch(entry))
+                    {
+                        AbortHatch(entry, "World hatch ended without registering the requested unit.");
+                    }
+                    yield break;
+                }
+                yield return yielded;
+            }
+        }
+
+        private void CancelHatch(ProductionEntry entry, string reason)
+        {
+            if (!_authorityQueue.Complete(entry))
+            {
+                return;
+            }
+            var player = Ledger.ForPlayer(entry.OwnerId);
+            player.MarkCancelled(entry.UnitType);
+            player.Nectar += entry.Cost;
+            LastMessage = $"Production failed for {entry.UnitType} (#{entry.RequestId}).";
+            MultiplayerPlugin.Log?.LogWarning($"{LastMessage} {reason}");
+            BroadcastEconomy();
+            if (entry.OwnerId == 1)
+            {
+                Rejected?.Invoke(SpawnRejectionReason.InternalError);
+            }
+            else
+            {
+                RememberRemoteRejection(entry.RequestId, Reject(entry.UnitType, SpawnRejectionReason.InternalError));
+            }
+            _presenter.SyncVisuals();
+        }
+
+        private void AbortHatch(ProductionEntry entry, string reason)
+        {
+            var message = $"Authoritative hatch failed for player {entry.OwnerId}, request #{entry.RequestId}. {reason}";
+            LastMessage = message;
+            MultiplayerPlugin.Log?.LogError(message);
+            _runtime.Peer?.Disconnect(message);
         }
 
         private void SendAccepted(ProductionEntry entry)
@@ -383,14 +494,12 @@ namespace SwarmQueenMultiplayer
                 {
                     return;
                 }
-                if (_replicated.All(item => item.OwnerId != entry.OwnerId || item.RequestId != entry.RequestId))
+                if (entry.OwnerId != SessionContext.LocalPlayerId || _replicated.Any(item => item.RequestId == entry.RequestId))
                 {
-                    _replicated.Add(entry);
+                    return;
                 }
-                if (entry.OwnerId == SessionContext.LocalPlayerId)
-                {
-                    LastMessage = $"Request #{entry.RequestId} accepted.";
-                }
+                _replicated.Add(entry);
+                LastMessage = $"Request #{entry.RequestId} accepted.";
                 _presenter.SyncVisuals();
             }
         }
@@ -401,17 +510,20 @@ namespace SwarmQueenMultiplayer
             {
                 return;
             }
-            foreach (var entry in _authorityQueue.ForPlayer(ownerId))
+            var entries = _authorityQueue.ForPlayer(ownerId);
+            if (entries.Count == 0)
             {
-                _runtime.Peer.SendUnreliable(PacketType.ProductionProgress, writer =>
-                {
-                    writer.Write(entry.OwnerId);
-                    writer.Write(entry.RequestId);
-                    writer.Write(entry.RemainingSeconds);
-                    writer.Write(entry.TotalSeconds);
-                    writer.Write((byte)entry.State);
-                });
+                return;
             }
+            var entry = entries[0];
+            _runtime.Peer.SendUnreliable(PacketType.ProductionProgress, writer =>
+            {
+                writer.Write(entry.OwnerId);
+                writer.Write(entry.RequestId);
+                writer.Write(entry.RemainingSeconds);
+                writer.Write(entry.TotalSeconds);
+                writer.Write((byte)entry.State);
+            });
         }
 
         internal void HandleProgress(PacketEnvelope packet)
@@ -429,25 +541,35 @@ namespace SwarmQueenMultiplayer
                 var state = (ProductionEntryState)reader.ReadByte();
                 PacketReader.RequireEnd(reader);
                 var entry = _replicated.FirstOrDefault(item => item.OwnerId == ownerId && item.RequestId == requestId);
-                if (entry == null || float.IsNaN(remaining) || float.IsInfinity(remaining) || total <= 0f ||
-                    !Enum.IsDefined(typeof(ProductionEntryState), state))
+                if (entry == null || float.IsNaN(remaining) || float.IsInfinity(remaining) || total != entry.TotalSeconds ||
+                    state < entry.State || state > ProductionEntryState.WorldHatching)
                 {
                     return;
                 }
-                entry.RemainingSeconds = Mathf.Clamp(remaining, 0f, total);
-                entry.TotalSeconds = total;
+                entry.RemainingSeconds = Mathf.Min(entry.RemainingSeconds, Mathf.Clamp(remaining, 0f, total));
                 entry.State = state;
             }
         }
 
         private void SendRejection(int requestId, CustomUnit unitType, SpawnRejectionReason reason)
         {
-            _runtime.Peer.SendReliable(PacketType.SpawnRejected, writer =>
+            _runtime.Peer?.SendReliable(PacketType.SpawnRejected, writer =>
             {
                 writer.Write(requestId);
                 writer.Write((int)unitType);
                 writer.Write((byte)reason);
             });
+        }
+
+        private void RememberRemoteRejection(int requestId, RemoteRequestResult result)
+        {
+            if (_remoteRejectionOrder.Count >= RejectionHistoryLimit)
+            {
+                _remoteRejections.Remove(_remoteRejectionOrder.Dequeue());
+            }
+            _remoteRejections.Add(requestId, result);
+            _remoteRejectionOrder.Enqueue(requestId);
+            SendRejection(requestId, result.UnitType, result.Reason);
         }
 
         private static RemoteRequestResult Reject(CustomUnit unitType, SpawnRejectionReason reason)
@@ -464,14 +586,9 @@ namespace SwarmQueenMultiplayer
             return unitType == (CustomUnit)22 ? 8f : 2f;
         }
 
-        private static long Key(int ownerId, int requestId)
-        {
-            return ((long)ownerId << 32) | (uint)requestId;
-        }
-
         private static void WriteCounts(System.IO.BinaryWriter writer, PlayerState player)
         {
-            foreach (CustomUnit unitType in Enum.GetValues(typeof(CustomUnit)))
+            foreach (var unitType in UnitTypes)
             {
                 writer.Write(player.GetLiveCount(unitType));
                 writer.Write(player.GetPendingCount(unitType));
@@ -481,7 +598,7 @@ namespace SwarmQueenMultiplayer
         private static PlayerState ReadCounts(System.IO.BinaryReader reader)
         {
             var player = new PlayerState(0);
-            foreach (CustomUnit unitType in Enum.GetValues(typeof(CustomUnit)))
+            foreach (var unitType in UnitTypes)
             {
                 player.LiveUnits[unitType] = reader.ReadInt32();
                 player.PendingUnits[unitType] = reader.ReadInt32();

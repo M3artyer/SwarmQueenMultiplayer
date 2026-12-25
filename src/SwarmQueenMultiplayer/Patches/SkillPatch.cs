@@ -51,13 +51,23 @@ namespace SwarmQueenMultiplayer.Patches
     [HarmonyPatch(typeof(NeurotoxinShow), "SpawnAndMoveDirectly")]
     internal static class NeurotoxinSpawnPatch
     {
-        private static bool Prefix(Vector2 targetPos)
+        private static bool Prefix(Vector2 startPos, Vector2 targetPos, bool friend, out bool __state)
         {
-            if (!SessionContext.IsMatchActive || SessionContext.IsAuthority)
+            __state = false;
+            if (!SessionContext.IsMatchActive)
             {
                 return true;
             }
             var skills = MultiplayerPlugin.Instance.Runtime.Skills;
+            if (SessionContext.IsAuthority)
+            {
+                if (skills.IsExecutingRemote || !friend || !Mathf.Approximately(startPos.x, -10f))
+                {
+                    return true;
+                }
+                __state = skills.CanCastLeft;
+                return __state;
+            }
             if (skills.IsApplyingRemoteVisual)
             {
                 return true;
@@ -66,16 +76,11 @@ namespace SwarmQueenMultiplayer.Patches
             return false;
         }
 
-        private static void Postfix(Vector2 startPos, Vector2 targetPos, bool friend)
+        private static void Postfix(Vector2 targetPos, bool __state)
         {
-            if (!SessionContext.IsMatchActive || !SessionContext.IsAuthority)
+            if (__state)
             {
-                return;
-            }
-            var skills = MultiplayerPlugin.Instance.Runtime.Skills;
-            if (!skills.IsExecutingRemote && friend && Mathf.Approximately(startPos.x, -10f))
-            {
-                skills.CompleteHostLeftCast(targetPos);
+                MultiplayerPlugin.Instance.Runtime.Skills.CompleteHostLeftCast(targetPos);
             }
         }
     }

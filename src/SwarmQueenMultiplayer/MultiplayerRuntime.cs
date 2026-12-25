@@ -5,6 +5,7 @@ using SwarmQueenMultiplayer.Core;
 using SwarmQueenMultiplayer.Network;
 using SwarmQueenMultiplayer.Sync;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace SwarmQueenMultiplayer
 {
@@ -12,6 +13,10 @@ namespace SwarmQueenMultiplayer
     {
         private bool _debugAutoStart;
         private bool _destroying;
+        private bool _returning;
+        private bool _levelLoaded;
+        private float _loadDeadline;
+        private int? _previousLevel;
 
         internal ConnectionPeer Peer { get; private set; }
         internal string LastError { get; private set; }
@@ -33,14 +38,29 @@ namespace SwarmQueenMultiplayer
             TimeControl = new TimeControlCoordinator(this);
             Skills = new SkillCoordinator(this);
             MainThreadDispatcher.Error += OnDispatcherError;
+            SceneManager.sceneLoaded += OnSceneLoaded;
         }
 
         private void Update()
         {
             MainThreadDispatcher.Drain();
+            if (!SessionContext.IsMultiplayer || _returning)
+            {
+                return;
+            }
+            if (SessionContext.Phase == MatchPhase.Loading && !_debugAutoStart && Time.unscaledTime >= _loadDeadline)
+            {
+                LastError = "战场加载超时，请重新建立对战。";
+                ReturnOffline();
+                return;
+            }
             try
             {
                 Peer?.Tick();
+                if (_returning || !SessionContext.IsMatchActive)
+                {
+                    return;
+                }
                 Registry.Update();
                 Scene.WatchLevel();
                 Scene.Tick();
@@ -60,10 +80,13 @@ namespace SwarmQueenMultiplayer
         {
             if (port < 1 || port > 65535)
             {
-                LastError = "Port must be between 1 and 65535.";
+                LastError = "端口范围为 1 至 65535。";
                 return false;
             }
-            ClosePeer();
+            if (SessionContext.IsMultiplayer)
+            {
+                return false;
+            }
             ResetSessionState();
             _debugAutoStart = debugAutoStart;
             SessionContext.BeginHost();
@@ -83,9 +106,9 @@ namespace SwarmQueenMultiplayer
             }
             catch (Exception exception)
             {
-                LastError = exception.Message;
-                SessionContext.MarkDisconnected(true);
-                ClosePeer();
+                LastError = exception is SocketException socket && socket.SocketErrorCode == SocketError.AddressAlreadyInUse
+                    ? "端口已被占用，请更换端口。" : exception.Message;
+                FinishOffline();
                 return false;
             }
         }
@@ -94,10 +117,13 @@ namespace SwarmQueenMultiplayer
         {
             if (!IPAddress.TryParse(address, out var ipAddress) || ipAddress.AddressFamily != AddressFamily.InterNetwork || port < 1 || port > 65535)
             {
-                LastError = "Enter a valid IPv4 address and port.";
+                LastError = "请输入有效 IPv4 地址和端口。";
                 return false;
             }
-            ClosePeer();
+            if (SessionContext.IsMultiplayer)
+            {
+                return false;
+            }
             ResetSessionState();
             _debugAutoStart = debugAutoStart;
             SessionContext.BeginClient();
@@ -113,9 +139,9 @@ namespace SwarmQueenMultiplayer
             }
             catch (Exception exception)
             {
-                LastError = exception.Message;
-                SessionContext.MarkDisconnected(true);
-                ClosePeer();
+                LastError = exception is SocketException socket && socket.SocketErrorCode == SocketError.AddressAlreadyInUse
+                    ? "端口已被占用，请更换端口。" : exception.Message;
+                FinishOffline();
                 return false;
             }
         }
@@ -128,13 +154,7 @@ namespace SwarmQueenMultiplayer
                 return false;
             }
             _debugAutoStart = false;
-            RemoteFactory.DestroyAllPuppets();
-            RemoteFactory.Clear();
-            Registry.Clear();
-            Production.ResetSession();
-            Scene.Reset();
-            Combat.Reset();
-            TimeControl.Reset();
+            ResetSessionState();
             SessionContext.BeginMatch(NewMatchId(), 24);
             SendMatchStart();
             LoadMultiplayerScene();
@@ -166,24 +186,59 @@ namespace SwarmQueenMultiplayer
 
         internal void StopSession()
         {
-            Peer?.Disconnect("Local disconnect.");
-            SessionContext.MarkDisconnected();
+            ReturnOffline();
         }
 
         internal void ReturnOffline()
         {
-            var returnToMenu = !_destroying && SessionContext.IsMatchActive &&
-                UnityEngine.SceneManagement.SceneManager.GetActiveScene().name != "Map";
+            if (!SessionContext.IsMultiplayer || (_returning && !_destroying))
+            {
+                return;
+            }
+            _returning = true;
+            ClosePeer();
+            if (!_destroying && SessionContext.IsMatchActive &&
+                (SceneManager.GetActiveScene().name != "Map" || !_debugAutoStart))
+            {
+                // Keep the save patches active through the old scene's unload callbacks.
+                TimeControl.Reset();
+                SceneManager.LoadScene("Map");
+                return;
+            }
+            FinishOffline();
+        }
+
+        private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, LoadSceneMode mode)
+        {
+            if (!SessionContext.IsMatchActive || mode != LoadSceneMode.Single)
+            {
+                return;
+            }
+            if (scene.name == "Level")
+            {
+                _levelLoaded = true;
+            }
+            else if (scene.name == "Map" && (_returning || _levelLoaded))
+            {
+                FinishOffline();
+            }
+        }
+
+        private void FinishOffline()
+        {
             ClosePeer();
             ResetSessionState();
             MainThreadDispatcher.Clear();
-            SessionContext.ReturnToOffline();
-            SetRunInBackground(false);
-            MultiplayerPlugin.Log.LogInfo("Returned to offline mode; session state cleared.");
-            if (returnToMenu)
+            if (_previousLevel.HasValue)
             {
-                UnityEngine.SceneManagement.SceneManager.LoadScene("Map");
+                Global.level = _previousLevel.Value;
+                _previousLevel = null;
             }
+            SessionContext.ReturnToOffline();
+            _returning = false;
+            _levelLoaded = false;
+            SetRunInBackground(UnitControl.globalSetting != null && UnitControl.RunInBackground);
+            MultiplayerPlugin.Log.LogInfo("Returned to offline mode; session state cleared.");
         }
 
         private static void SetRunInBackground(bool value)
@@ -233,6 +288,8 @@ namespace SwarmQueenMultiplayer
             {
                 return;
             }
+            _loadDeadline = Time.unscaledTime + 60f;
+            _previousLevel = Global.level;
             Global.level = SessionContext.MapId;
             var transition = SceneTransitionManager.Instance;
             if (transition != null)
@@ -249,13 +306,9 @@ namespace SwarmQueenMultiplayer
         private void OnDisconnected(string reason)
         {
             LastError = reason;
-            var wasInMatch = SessionContext.IsMatchActive;
             SessionContext.MarkDisconnected();
             MultiplayerPlugin.Log.LogWarning($"Peer disconnected: {reason}");
-            if (wasInMatch)
-            {
-                ReturnOffline();
-            }
+            ReturnOffline();
         }
 
         private void OnMessage(PacketEnvelope packet)
@@ -336,7 +389,7 @@ namespace SwarmQueenMultiplayer
 
         private void HandleMatchStart(PacketEnvelope packet)
         {
-            if (SessionContext.IsAuthority || SessionContext.Mode != SessionMode.Client || packet.MatchId == 0)
+            if (SessionContext.IsAuthority || SessionContext.Mode != SessionMode.Client || SessionContext.Phase != MatchPhase.Lobby || packet.MatchId == 0)
             {
                 return;
             }
@@ -349,12 +402,7 @@ namespace SwarmQueenMultiplayer
                     LastError = $"Unsupported multiplayer map {mapId}.";
                     return;
                 }
-                RemoteFactory.Clear();
-                Registry.Clear();
-                Production.ResetSession();
-                Scene.Reset();
-                Combat.Reset();
-                TimeControl.Reset();
+                ResetSessionState();
                 SessionContext.BeginMatch(packet.MatchId, mapId);
                 MultiplayerPlugin.Log.LogInfo($"MatchStart accepted: match={packet.MatchId}, map={mapId}, autoLoad={!_debugAutoStart}.");
                 if (!_debugAutoStart)
@@ -371,7 +419,7 @@ namespace SwarmQueenMultiplayer
                 Peer.Connected -= OnConnected;
                 Peer.Disconnected -= OnDisconnected;
                 Peer.MessageReceived -= OnMessage;
-                Peer.Stop();
+                Peer.Disconnect("对方已退出。");
                 Peer = null;
             }
         }
@@ -379,7 +427,6 @@ namespace SwarmQueenMultiplayer
         private void ResetSessionState()
         {
             RemoteFactory.DestroyAllPuppets();
-            RemoteFactory.Clear();
             Registry.Clear();
             Production.ResetSession();
             Scene.Reset();
@@ -404,6 +451,7 @@ namespace SwarmQueenMultiplayer
         private void OnDestroy()
         {
             _destroying = true;
+            SceneManager.sceneLoaded -= OnSceneLoaded;
             MainThreadDispatcher.Error -= OnDispatcherError;
             ReturnOffline();
         }

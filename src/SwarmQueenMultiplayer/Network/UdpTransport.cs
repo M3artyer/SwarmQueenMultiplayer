@@ -17,16 +17,18 @@ namespace SwarmQueenMultiplayer.Network
         private readonly UdpClient _client;
         private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
         private Task _receiveTask;
-        private bool _disposed;
+        private volatile bool _disposed;
+        internal volatile bool ReceiveFailed;
         private int _sendDiagCount;
 
         internal event Action<Datagram> DatagramReceived;
         internal string LastError { get; private set; }
-        internal int LocalPort => ((IPEndPoint)_client.Client.LocalEndPoint).Port;
+        internal int LocalPort { get; }
 
         private UdpTransport(IPEndPoint localEndPoint)
         {
             _client = new UdpClient(localEndPoint);
+            LocalPort = ((IPEndPoint)_client.Client.LocalEndPoint).Port;
             _client.Client.ReceiveBufferSize = 256 * 1024;
             _client.Client.SendBufferSize = 256 * 1024;
         }
@@ -83,27 +85,38 @@ namespace SwarmQueenMultiplayer.Network
             {
                 while (!_shutdown.IsCancellationRequested)
                 {
-                    var result = await _client.ReceiveAsync().ConfigureAwait(false);
+                    UdpReceiveResult result;
+                    try
+                    {
+                        result = await _client.ReceiveAsync().ConfigureAwait(false);
+                    }
+                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset ||
+                                                     ex.SocketErrorCode == SocketError.MessageSize)
+                    {
+                        // Windows may report an unreachable UDP peer on the next receive.
+                        continue;
+                    }
                     if (result.Buffer.Length > PacketWriter.MaximumPacketSize)
                     {
                         continue;
                     }
                     var datagram = new Datagram { Data = result.Buffer, RemoteEndPoint = result.RemoteEndPoint };
-                    MainThreadDispatcher.Enqueue(() => DatagramReceived?.Invoke(datagram));
-                }
-            }
-            catch (Exception exception) when (exception is SocketException || exception is ObjectDisposedException || exception is OperationCanceledException)
-            {
-                if (!_shutdown.IsCancellationRequested)
-                {
-                    LastError = exception.Message;
-                    MultiplayerPlugin.Log?.LogWarning($"UDP receive loop stopped: {exception.GetType().Name}: {exception.Message}");
+                    MainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (!_disposed)
+                        {
+                            DatagramReceived?.Invoke(datagram);
+                        }
+                    });
                 }
             }
             catch (Exception exception)
             {
-                LastError = exception.Message;
-                MultiplayerPlugin.Log?.LogError($"UDP receive loop crashed: {exception}");
+                if (!_disposed)
+                {
+                    LastError = exception.Message;
+                    ReceiveFailed = true;
+                }
             }
         }
 

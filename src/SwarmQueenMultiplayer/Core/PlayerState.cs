@@ -52,8 +52,13 @@ namespace SwarmQueenMultiplayer.Core
 
         internal void MarkProduced(CustomUnit unitType)
         {
-            Set(PendingUnits, unitType, System.Math.Max(0, Get(PendingUnits, unitType) - 1));
             Set(LiveUnits, unitType, Get(LiveUnits, unitType) + 1);
+        }
+
+        internal void CompleteProduction(CustomUnit unitType)
+        {
+            MarkCancelled(unitType);
+            MarkProduced(unitType);
         }
 
         internal void MarkCancelled(CustomUnit unitType)

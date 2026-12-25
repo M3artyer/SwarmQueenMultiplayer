@@ -33,7 +33,7 @@ namespace SwarmQueenMultiplayer.Patches
     {
         private static bool Prefix()
         {
-            if (!SessionContext.IsMatchActive)
+            if (!SessionContext.IsMatchActive || EggMenuMotion.Stepping)
             {
                 return true;
             }
@@ -45,13 +45,13 @@ namespace SwarmQueenMultiplayer.Patches
     [HarmonyPatch(typeof(EggController), "PauseGame", new Type[] { typeof(bool), typeof(string), typeof(bool) })]
     internal static class PauseOverloadVotePatch
     {
-        private static bool Prefix()
+        private static bool Prefix(bool __0)
         {
             if (!SessionContext.IsMatchActive)
             {
                 return true;
             }
-            MultiplayerPlugin.Instance.Runtime.TimeControl.RequestPause(true);
+            MultiplayerPlugin.Instance.Runtime.TimeControl.RequestPause(__0);
             return false;
         }
     }
@@ -61,7 +61,7 @@ namespace SwarmQueenMultiplayer.Patches
     {
         private static bool Prefix()
         {
-            if (!SessionContext.IsMatchActive)
+            if (!SessionContext.IsMatchActive || EggMenuMotion.Stepping)
             {
                 return true;
             }

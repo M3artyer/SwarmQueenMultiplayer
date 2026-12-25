@@ -21,23 +21,21 @@ namespace SwarmQueenMultiplayer.Network
         internal long RetransmitCount { get; private set; }
         internal long DuplicateCount { get; private set; }
 
-        internal uint NextSequence()
+        internal uint NextSequence => _nextSequence;
+
+        private static uint Next(uint sequence)
         {
-            var sequence = _nextSequence++;
-            if (_nextSequence == 0)
-            {
-                _nextSequence = 1;
-            }
-            return sequence;
+            return sequence == uint.MaxValue ? 1 : sequence + 1;
         }
 
         internal void Track(uint sequence, byte[] data, double now)
         {
-            if (_outgoing.Count >= 4096)
+            if (sequence != _nextSequence || _outgoing.Count >= 4096)
             {
-                throw new InvalidOperationException("Reliable send queue is full.");
+                throw new InvalidOperationException("Reliable send queue is full or out of sequence.");
             }
-            _outgoing[sequence] = new PendingPacket { Data = data, LastSentAt = now, Attempts = 1 };
+            _outgoing.Add(sequence, new PendingPacket { Data = data, LastSentAt = now, Attempts = 1 });
+            _nextSequence = Next(sequence);
         }
 
         internal void Acknowledge(uint sequence)
@@ -45,35 +43,39 @@ namespace SwarmQueenMultiplayer.Network
             _outgoing.Remove(sequence);
         }
 
-        internal void Accept(PacketEnvelope packet, Action<PacketEnvelope> deliver)
+        // Only acknowledge messages we delivered, retained, or already delivered earlier.
+        internal bool Accept(PacketEnvelope packet, Action<PacketEnvelope> deliver)
         {
             var sequence = packet.Sequence;
             if (sequence == 0)
             {
-                return;
+                return false;
             }
-            if (sequence < _expectedSequence)
+            var distance = unchecked((int)(sequence - _expectedSequence));
+            if (distance < 0 || _incoming.ContainsKey(sequence))
             {
                 DuplicateCount++;
-                return;
+                return true;
             }
-            if (sequence > _expectedSequence)
+            if (distance > 1024)
             {
-                if (sequence - _expectedSequence <= 1024 && _incoming.Count < 2048 && !_incoming.ContainsKey(sequence))
-                {
-                    _incoming.Add(sequence, packet);
-                }
-                return;
+                return false;
+            }
+            if (distance > 0)
+            {
+                _incoming.Add(sequence, packet);
+                return true;
             }
 
             deliver(packet);
-            _expectedSequence++;
+            _expectedSequence = Next(_expectedSequence);
             while (_incoming.TryGetValue(_expectedSequence, out var buffered))
             {
-                _incoming.Remove(_expectedSequence);
                 deliver(buffered);
-                _expectedSequence++;
+                _incoming.Remove(_expectedSequence);
+                _expectedSequence = Next(_expectedSequence);
             }
+            return true;
         }
 
         internal bool Advance(double now, double resendDelay, int maximumAttempts, Action<byte[]> resend, out uint failedSequence)

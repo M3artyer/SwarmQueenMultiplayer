@@ -9,7 +9,7 @@ namespace SwarmQueenMultiplayer
     {
         internal const string Guid = "io.github.swarmqueen.multiplayer";
         internal const string Name = "SwarmQueen Multiplayer";
-        internal const string Version = "0.2.0";
+        internal const string Version = "0.3.1";
     }
 
     [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
@@ -28,6 +28,7 @@ namespace SwarmQueenMultiplayer
             DontDestroyOnLoad(runtimeObject);
             Runtime = runtimeObject.AddComponent<MultiplayerRuntime>();
             runtimeObject.AddComponent<UI.MultiplayerLobby>();
+            runtimeObject.AddComponent<UI.BattleOverlay>();
             runtimeObject.AddComponent<UI.DebugOverlay>();
             _harmony = new Harmony(PluginInfo.Guid);
             _harmony.PatchAll();

@@ -49,12 +49,15 @@ namespace SwarmQueenMultiplayer.Core
             CurrentSpeedIndex = 0;
             CurrentTimeScale = 1f;
             LastMessage = null;
-            ApplyScale(1f);
+            if (SessionContext.IsMatchActive)
+            {
+                ApplyScale(1f);
+            }
         }
 
         internal void Tick()
         {
-            if (!SessionContext.IsMatchActive || _runtime.Peer == null || !_runtime.Peer.IsConnected)
+            if (SessionContext.Phase != MatchPhase.Playing || _runtime.Peer == null || !_runtime.Peer.IsConnected)
             {
                 return;
             }
@@ -135,6 +138,10 @@ namespace SwarmQueenMultiplayer.Core
                 var speedIndex = reader.ReadInt32();
                 var paused = reader.ReadBoolean();
                 PacketReader.RequireEnd(reader);
+                if (SessionContext.Phase != MatchPhase.Playing || requestId <= 0)
+                {
+                    return;
+                }
                 if (kind == 0)
                 {
                     if (Pending != null)
@@ -194,10 +201,11 @@ namespace SwarmQueenMultiplayer.Core
                 PacketReader.RequireEnd(reader);
                 if (state == TimeControlResultState.Pending)
                 {
+                    vote.ExpiresAt = Time.unscaledTime + 15f;
                     Pending = vote;
                     return;
                 }
-                if (Pending != null && Pending.RequestId != vote.RequestId)
+                if (Pending != null && (Pending.RequestId != vote.RequestId || Pending.InitiatorId != vote.InitiatorId))
                 {
                     return;
                 }
@@ -214,13 +222,14 @@ namespace SwarmQueenMultiplayer.Core
 
         private void RequestChange(int speedIndex, bool paused)
         {
-            if (!SessionContext.IsMatchActive || _runtime.Peer == null || !_runtime.Peer.IsConnected || _runtime.Combat.MatchEnded || Pending != null || !IsValidSpeedIndex(speedIndex))
+            if (SessionContext.Phase != MatchPhase.Playing || _runtime.Peer == null || !_runtime.Peer.IsConnected || _runtime.Combat.MatchEnded || Pending != null || !IsValidSpeedIndex(speedIndex))
             {
                 return;
             }
             var vote = new PendingVote
             {
-                RequestId = ++_nextRequestId,
+                // Distinct IDs also disambiguate crossed cancellation and acceptance packets.
+                RequestId = 2 * ++_nextRequestId + (SessionContext.IsAuthority ? 0 : 1),
                 InitiatorId = SessionContext.LocalPlayerId,
                 SpeedIndex = speedIndex,
                 Paused = paused,
@@ -241,6 +250,11 @@ namespace SwarmQueenMultiplayer.Core
         {
             if (Pending == null)
             {
+                return;
+            }
+            if (SessionContext.Phase != MatchPhase.Playing || Time.unscaledTime >= Pending.ExpiresAt)
+            {
+                Tick();
                 return;
             }
             var applied = Pending;

@@ -1,14 +1,29 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using SwarmQueenMultiplayer.Core;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace SwarmQueenMultiplayer.Sync
 {
     internal sealed class RemoteEntityFactory
     {
+        private sealed class PendingSpawn
+        {
+            internal SpawnEntityData Data;
+            internal float ExpiresAt;
+        }
+
+        private const float RetryInterval = 0.1f;
+        private const float VisualSpawnTimeout = 3f;
+        private const float EssentialSpawnTimeout = 10f;
+        private const int PendingSpawnLimit = 1024;
+
         private readonly MultiplayerRuntime _runtime;
-        private readonly Dictionary<int, SpawnEntityData> _pendingSpawns = new Dictionary<int, SpawnEntityData>();
+        private readonly Dictionary<int, PendingSpawn> _pendingSpawns = new Dictionary<int, PendingSpawn>();
+        private readonly List<PendingSpawn> _retrySpawns = new List<PendingSpawn>();
+        private float _nextRetryAt;
 
         internal RemoteEntityFactory(MultiplayerRuntime runtime)
         {
@@ -17,61 +32,111 @@ namespace SwarmQueenMultiplayer.Sync
 
         internal void HandleSpawn(SpawnEntityData data)
         {
-            if (SessionContext.IsAuthority || _runtime.Registry.IdToEntity.ContainsKey(data.EntityId) || _pendingSpawns.ContainsKey(data.EntityId))
+            if (SessionContext.IsAuthority || _runtime.Registry.KnowsClientEntity(data.EntityId) || _pendingSpawns.ContainsKey(data.EntityId))
             {
                 return;
             }
             if (!IsValid(data))
             {
-                MultiplayerPlugin.Log.LogWarning($"Rejected invalid SpawnEntity packet for entity {data.EntityId}.");
+                MultiplayerPlugin.Log?.LogWarning($"Rejected invalid SpawnEntity packet for entity {data.EntityId}.");
                 return;
             }
-            _pendingSpawns[data.EntityId] = data;
-            TrySpawn(data);
+            if (_pendingSpawns.Count >= PendingSpawnLimit)
+            {
+                FailSpawn(data, "Too many entity spawns waiting for dependencies.");
+                return;
+            }
+            var pending = new PendingSpawn
+            {
+                Data = data,
+                ExpiresAt = Time.unscaledTime + (IsEssential(data) ? EssentialSpawnTimeout : VisualSpawnTimeout)
+            };
+            _pendingSpawns.Add(data.EntityId, pending);
+            TryPendingSpawn(pending);
         }
 
         internal void Tick()
         {
-            foreach (var data in _pendingSpawns.Values.ToArray())
+            if (_pendingSpawns.Count == 0 || Time.unscaledTime < _nextRetryAt)
             {
-                TrySpawn(data);
+                return;
             }
+            _nextRetryAt = Time.unscaledTime + RetryInterval;
+            _retrySpawns.AddRange(_pendingSpawns.Values);
+            for (var i = 0; i < _retrySpawns.Count; i++)
+            {
+                TryPendingSpawn(_retrySpawns[i]);
+            }
+            _retrySpawns.Clear();
         }
 
         internal void Clear()
         {
             _pendingSpawns.Clear();
+            _retrySpawns.Clear();
+            _nextRetryAt = 0f;
         }
 
         internal void DestroyAllPuppets()
         {
             foreach (var pair in _runtime.Registry.IdToEntity.ToArray())
             {
-                if (pair.Value == null)
+                var record = _runtime.Registry.GetRecord(pair.Key);
+                if (pair.Value == null || record?.IsClient != true)
                 {
                     continue;
                 }
-                var record = _runtime.Registry.GetRecord(pair.Key);
-                if (record != null && record.Kind == EntityKind.Queen)
+                if (record.Kind == EntityKind.Queen)
                 {
-                    var puppet = pair.Value.GetComponent<NetworkPuppet>();
-                    if (puppet != null)
-                    {
-                        Object.Destroy(puppet);
-                    }
+                    Object.Destroy(record.Puppet);
+                }
+                else if (record.Kind == EntityKind.Projectile && ProjectileController.Instance != null)
+                {
+                    RecycleProjectile(record, pair.Value);
+                }
+                else if (record.Kind == EntityKind.SmartBug && SmartBugPool.Instance != null)
+                {
+                    SmartBugPool.Instance.ReturnBug(pair.Value.GetComponent<SmartBug>());
                 }
                 else
                 {
                     Object.Destroy(pair.Value);
                 }
             }
-            _pendingSpawns.Clear();
+            Clear();
+        }
+
+        private void TryPendingSpawn(PendingSpawn pending)
+        {
+            var data = pending.Data;
+            if (data.Kind == EntityKind.Projectile && _runtime.Registry.HasPendingDeath(data.EntityId))
+            {
+                DiscardSpawn(data.EntityId);
+                return;
+            }
+            try
+            {
+                if (TrySpawn(data))
+                {
+                    _pendingSpawns.Remove(data.EntityId);
+                    return;
+                }
+            }
+            catch (Exception exception)
+            {
+                FailSpawn(data, exception.Message);
+                return;
+            }
+            if (Time.unscaledTime >= pending.ExpiresAt)
+            {
+                FailSpawn(data, "Timed out waiting for entity dependencies.");
+            }
         }
 
         private bool TrySpawn(SpawnEntityData data)
         {
             var controller = UnitController.Instance;
-            if (controller == null || HatchedEgg.Instance == null)
+            if (controller == null)
             {
                 return false;
             }
@@ -82,99 +147,98 @@ namespace SwarmQueenMultiplayer.Sync
                 {
                     return false;
                 }
-                var queenPuppet = queen.GetComponent<NetworkPuppet>() ?? queen.gameObject.AddComponent<NetworkPuppet>();
-                queenPuppet.Configure(data.EntityId, null, queen);
-                queenPuppet.ApplyPosition(data.Position);
-                queenPuppet.ApplyHealth(data.Health);
-                _runtime.Registry.RegisterClientEntity(data, queen.gameObject);
-                _pendingSpawns.Remove(data.EntityId);
+                var puppet = GetPuppet(queen.gameObject);
+                puppet.Configure(data.EntityId, null, queen);
+                FinishSpawn(data, queen.gameObject, puppet);
                 return true;
             }
             if (data.Kind == EntityKind.SmartBug)
             {
                 var pool = SmartBugPool.Instance;
-                var target = HatchedEgg.Instance.parent1;
+                var target = HatchedEgg.Instance?.parent1;
                 if (pool == null || target == null)
                 {
                     return false;
                 }
+                var previousCount = pool.activeBugs.Count;
                 using (RemoteSpawnScope.Enter())
                 {
                     pool.SpawnBug(null, target.transform, data.TeamId == 1, data.Position.y, 1f, target);
                 }
-                var bug = pool.activeBugs.LastOrDefault();
+                var bug = pool.activeBugs.Count > previousCount ? pool.activeBugs[previousCount] : null;
                 if (bug == null)
                 {
-                    return true;
+                    throw new InvalidOperationException("The game did not create a SmartBug.");
                 }
-                _runtime.Registry.Remove(bug.gameObject);
-                var bugPuppet = bug.GetComponent<NetworkPuppet>() ?? bug.gameObject.AddComponent<NetworkPuppet>();
-                bugPuppet.ConfigureSmartBug(data.EntityId, bug);
-                bugPuppet.ApplyPosition(data.Position);
-                _runtime.Registry.RegisterClientEntity(data, bug.gameObject);
-                _pendingSpawns.Remove(data.EntityId);
+                var puppet = GetPuppet(bug.gameObject);
+                puppet.ConfigureSmartBug(data.EntityId, bug);
+                FinishSpawn(data, bug.gameObject, puppet);
                 return true;
             }
             if (data.Kind == EntityKind.Projectile)
             {
-                var projectileController = ProjectileController.Instance;
-                if (projectileController == null)
-                {
-                    return false;
-                }
-                var sourceUnit = controller.allUnits.FirstOrDefault(item => item != null && item.unitObject != null &&
-                    _runtime.Registry.TryGetEntityId(item.unitObject, out var sourceId) && sourceId == data.SourceEntityId);
-                if (sourceUnit == null)
-                {
-                    return false;
-                }
-                var previous = new HashSet<ProjectileData>(projectileController.activeProjectiles);
-                using (RemoteSpawnScope.Enter())
-                {
-                    projectileController.SpawnProjectile(sourceUnit, data.TargetPosition, sourceUnit.attacks, data.Facing, data.RandomOffset);
-                }
-                var projectile = projectileController.activeProjectiles.FirstOrDefault(item => !previous.Contains(item));
-                if (projectile?.projectileObj == null)
-                {
-                    return true;
-                }
-                _runtime.Registry.Remove(projectile.projectileObj);
-                var projectilePuppet = projectile.projectileObj.GetComponent<NetworkPuppet>() ?? projectile.projectileObj.AddComponent<NetworkPuppet>();
-                projectilePuppet.Configure(data.EntityId, null, null);
-                projectilePuppet.ApplyPosition(data.Position);
-                _runtime.Registry.RegisterClientEntity(data, projectile.projectileObj);
-                _pendingSpawns.Remove(data.EntityId);
-                return true;
+                return TrySpawnProjectile(data);
             }
-            if (data.Kind != EntityKind.Unit)
-            {
-                return true;
-            }
-
             var unitType = (CustomUnit)data.UnitType;
             var config = UnitConfigManager.GetConfig(unitType);
             if (config == null)
             {
-                return true;
+                throw new InvalidOperationException($"Missing unit configuration for {unitType}.");
             }
             UnitController.UnitData unit;
             using (RemoteSpawnScope.Enter())
             {
                 unit = controller.CreateUnit(unitType, data.Position, config.GetBaseStats(), config.GetAttacks(), data.TeamId == 1);
             }
-            if (unit == null || unit.unitObject == null)
+            if (unit?.unitObject == null)
             {
-                MultiplayerPlugin.Log.LogWarning($"Remote unit creation returned null for {unitType}.");
-                return true;
+                throw new InvalidOperationException($"The game did not create a unit for {unitType}.");
             }
-            var puppet = unit.unitObject.GetComponent<NetworkPuppet>() ?? unit.unitObject.AddComponent<NetworkPuppet>();
-            puppet.Configure(data.EntityId, unit, null);
-            puppet.ApplyPosition(data.Position);
-            puppet.ApplyHealth(data.Health);
-            _runtime.Registry.RegisterClientEntity(data, unit.unitObject);
-            _pendingSpawns.Remove(data.EntityId);
+            var unitPuppet = GetPuppet(unit.unitObject);
+            unitPuppet.Configure(data.EntityId, unit, null);
+            FinishSpawn(data, unit.unitObject, unitPuppet, unit);
             MultiplayerPlugin.Log?.LogInfo($"client spawned puppet entityId={data.EntityId} request={data.RequestId} type={unitType} team={data.TeamId}.");
             return true;
+        }
+
+        private bool TrySpawnProjectile(SpawnEntityData data)
+        {
+            var controller = ProjectileController.Instance;
+            var source = _runtime.Registry.GetRecord(data.SourceEntityId)?.Unit;
+            if (controller == null || source?.unitObject == null)
+            {
+                return false;
+            }
+            var previousCount = controller.activeProjectiles.Count;
+            using (RemoteSpawnScope.Enter())
+            {
+                controller.SpawnProjectile(source, data.TargetPosition, source.attacks, data.Facing, data.RandomOffset);
+            }
+            var projectile = controller.activeProjectiles.Count > previousCount ? controller.activeProjectiles[previousCount] : null;
+            if (projectile?.projectileObj == null)
+            {
+                throw new InvalidOperationException("The game did not create a projectile.");
+            }
+            var puppet = GetPuppet(projectile.projectileObj);
+            puppet.Configure(data.EntityId, null, null);
+            FinishSpawn(data, projectile.projectileObj, puppet, projectile: projectile);
+            return true;
+        }
+
+        private void FinishSpawn(SpawnEntityData data, GameObject entity, NetworkPuppet puppet,
+            UnitController.UnitData unit = null, ProjectileData projectile = null)
+        {
+            puppet.ApplyPosition(data.Position);
+            puppet.ApplyHealth(data.Health);
+            var record = _runtime.Registry.RegisterClientEntity(data, entity, puppet, unit, projectile);
+            if (record == null)
+            {
+                throw new InvalidOperationException("The entity could not be registered.");
+            }
+            if (record.IsDead)
+            {
+                PlayDeath(data.EntityId);
+            }
         }
 
         internal void PlayDeath(int entityId)
@@ -184,28 +248,61 @@ namespace SwarmQueenMultiplayer.Sync
             {
                 return;
             }
-            entity.GetComponent<NetworkPuppet>()?.PlayDeath();
-            if (record.Kind == EntityKind.Projectile && ProjectileController.Instance != null)
+            record.Puppet.PlayDeath();
+            if (record.Kind == EntityKind.Projectile)
             {
-                var projectile = ProjectileController.Instance.activeProjectiles.FirstOrDefault(item => item != null && item.projectileObj == entity);
-                if (projectile != null)
+                RecycleProjectile(record, entity);
+            }
+        }
+
+        private void RecycleProjectile(EntityRecord record, GameObject entity)
+        {
+            var controller = ProjectileController.Instance;
+            var projectile = record.Projectile;
+            record.Puppet.RestoreSimulation();
+            _runtime.Registry.Remove(entity);
+            if (controller != null && projectile != null)
+            {
+                controller.activeProjectiles.Remove(projectile);
+                using (SnapshotApplicationScope.Enter())
                 {
-                    using (SnapshotApplicationScope.Enter())
-                    {
-                        ProjectileController.Instance.RecycleToPool(projectile);
-                    }
+                    controller.RecycleToPool(projectile);
                 }
             }
         }
 
+        private void FailSpawn(SpawnEntityData data, string reason)
+        {
+            DiscardSpawn(data.EntityId);
+            var message = $"Failed to create remote {data.Kind} {data.EntityId}. {reason}";
+            MultiplayerPlugin.Log?.LogWarning(message);
+            if (IsEssential(data))
+            {
+                _runtime.Peer?.Disconnect(message);
+            }
+        }
+
+        private void DiscardSpawn(int entityId)
+        {
+            _pendingSpawns.Remove(entityId);
+            _runtime.Registry.DiscardClientEntity(entityId);
+        }
+
+        private static NetworkPuppet GetPuppet(GameObject entity)
+        {
+            return entity.GetComponent<NetworkPuppet>() ?? entity.AddComponent<NetworkPuppet>();
+        }
+
+        private static bool IsEssential(SpawnEntityData data)
+        {
+            return data.Kind == EntityKind.Unit || data.Kind == EntityKind.Queen;
+        }
+
         private static bool IsValid(SpawnEntityData data)
         {
-            if (data.EntityId <= 0 || data.RequestId < 0 || (data.OwnerId != 1 && data.OwnerId != 2) || (data.TeamId != 0 && data.TeamId != 1))
-            {
-                return false;
-            }
-            if (float.IsNaN(data.Position.x) || float.IsNaN(data.Position.y) || float.IsNaN(data.Position.z) ||
-                float.IsInfinity(data.Position.x) || float.IsInfinity(data.Position.y) || float.IsInfinity(data.Position.z))
+            if (data.EntityId <= 0 || data.RequestId < 0 || (data.OwnerId != 1 && data.OwnerId != 2) ||
+                data.TeamId != (data.OwnerId == 1 ? 1 : 0) || !IsFinite(data.Position.x) || !IsFinite(data.Position.y) ||
+                !IsFinite(data.Position.z) || !IsFinite(data.Health))
             {
                 return false;
             }
@@ -215,9 +312,15 @@ namespace SwarmQueenMultiplayer.Sync
             }
             if (data.Kind == EntityKind.Projectile)
             {
-                return data.SourceEntityId > 0;
+                return data.SourceEntityId > 0 && IsFinite(data.TargetPosition.x) && IsFinite(data.TargetPosition.y) &&
+                    IsFinite(data.TargetPosition.z) && IsFinite(data.Facing) && IsFinite(data.RandomOffset.x) && IsFinite(data.RandomOffset.y);
             }
             return data.Kind == EntityKind.Unit && UnitConfigManager.GetConfig((CustomUnit)data.UnitType) != null;
+        }
+
+        private static bool IsFinite(float value)
+        {
+            return !float.IsNaN(value) && !float.IsInfinity(value);
         }
     }
 }

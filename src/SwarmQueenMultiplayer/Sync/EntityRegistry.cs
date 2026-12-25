@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace SwarmQueenMultiplayer.Sync
@@ -14,10 +13,33 @@ namespace SwarmQueenMultiplayer.Sync
         internal int TeamId;
         internal bool IsDead;
         internal uint StateVersion;
+        internal uint? LastSnapshotTick;
+        internal float? LastBroadcastHealth;
+        internal UnitController.UnitData Unit;
+        internal QueenUnit Queen;
+        internal ProjectileData Projectile;
+        internal NetworkPuppet Puppet;
+        internal bool IsClient;
         internal int SourceEntityId;
         internal Vector3 TargetPosition;
         internal float Facing = 1f;
         internal Vector2 RandomOffset;
+
+        internal bool TryGetHealth(out float health)
+        {
+            if (Queen != null)
+            {
+                health = Queen.currentHealth;
+                return true;
+            }
+            if (Unit?.state != null)
+            {
+                health = Unit.state.currentHealth;
+                return true;
+            }
+            health = 0f;
+            return false;
+        }
     }
 
     internal sealed class EntityRegistry
@@ -25,13 +47,16 @@ namespace SwarmQueenMultiplayer.Sync
         private sealed class PendingEntityState
         {
             internal Vector3? Position;
+            internal uint? SnapshotTick;
             internal float? Health;
-            internal bool IsDead;
-            internal uint DeathVersion;
+            internal uint HealthVersion;
         }
 
         private readonly Dictionary<int, EntityRecord> _records = new Dictionary<int, EntityRecord>();
         private readonly Dictionary<int, PendingEntityState> _pendingUpdates = new Dictionary<int, PendingEntityState>();
+        private readonly Dictionary<int, uint> _pendingDeaths = new Dictionary<int, uint>();
+        private readonly HashSet<int> _retiredClientIds = new HashSet<int>();
+        private readonly List<int> _destroyedEntities = new List<int>();
         private int _nextEntityId = 1;
 
         internal readonly Dictionary<int, GameObject> IdToEntity = new Dictionary<int, GameObject>();
@@ -66,7 +91,8 @@ namespace SwarmQueenMultiplayer.Sync
                 Kind = EntityKind.Unit,
                 UnitType = unit.unitType,
                 OwnerId = unit.friendly ? 1 : 2,
-                TeamId = unit.friendly ? 1 : 0
+                TeamId = unit.friendly ? 1 : 0,
+                Unit = unit
             };
             Register(entityId, unit.unitObject, record);
             return true;
@@ -86,7 +112,8 @@ namespace SwarmQueenMultiplayer.Sync
                 Kind = EntityKind.Queen,
                 UnitType = CustomUnit.None,
                 OwnerId = queen.isFriendly ? 1 : 2,
-                TeamId = queen.isFriendly ? 1 : 0
+                TeamId = queen.isFriendly ? 1 : 0,
+                Queen = queen
             };
             Register(entityId, queen.gameObject, record);
             return true;
@@ -127,7 +154,8 @@ namespace SwarmQueenMultiplayer.Sync
         internal bool RegisterHostProjectile(ProjectileData projectile, float facing, Vector2 randomOffset, out int entityId)
         {
             entityId = 0;
-            if (projectile?.projectileObj == null || projectile.attacker == null)
+            if (projectile?.projectileObj == null || projectile.attacker == null ||
+                !TryGetEntityId(projectile.attacker.unitObject, out var sourceEntityId))
             {
                 return false;
             }
@@ -144,7 +172,6 @@ namespace SwarmQueenMultiplayer.Sync
                 }
             }
             entityId = AllocateId();
-            TryGetEntityId(projectile.attacker.unitObject, out var sourceEntityId);
             var record = new EntityRecord
             {
                 EntityId = entityId,
@@ -161,19 +188,12 @@ namespace SwarmQueenMultiplayer.Sync
             return true;
         }
 
-        internal bool RegisterClientEntity(SpawnEntityData data, GameObject entity)
+        internal EntityRecord RegisterClientEntity(SpawnEntityData data, GameObject entity, NetworkPuppet puppet,
+            UnitController.UnitData unit = null, ProjectileData projectile = null)
         {
-            if (entity == null || data.EntityId <= 0)
+            if (entity == null || data.EntityId <= 0 || KnowsClientEntity(data.EntityId) || EntityToId.ContainsKey(entity))
             {
-                return false;
-            }
-            if (IdToEntity.TryGetValue(data.EntityId, out var existing))
-            {
-                return existing == entity;
-            }
-            if (_records.ContainsKey(data.EntityId))
-            {
-                return false;
+                return null;
             }
             var record = new EntityRecord
             {
@@ -183,20 +203,24 @@ namespace SwarmQueenMultiplayer.Sync
                 UnitType = (CustomUnit)data.UnitType,
                 OwnerId = data.OwnerId,
                 TeamId = data.TeamId,
-                IsDead = false,
+                IsClient = true,
+                Puppet = puppet,
+                Unit = unit,
+                Projectile = projectile,
                 SourceEntityId = data.SourceEntityId,
                 TargetPosition = data.TargetPosition,
                 Facing = data.Facing,
                 RandomOffset = data.RandomOffset
             };
             Register(data.EntityId, entity, record);
-            ReplayPending(data.EntityId, entity);
-            return true;
+            ReplayPending(record);
+            return record;
         }
 
         internal SpawnEntityData CreateSpawnData(int entityId)
         {
-            if (!IdToEntity.TryGetValue(entityId, out var entity) || entity == null || !_records.TryGetValue(entityId, out var record))
+            if (!IdToEntity.TryGetValue(entityId, out var entity) || entity == null ||
+                !_records.TryGetValue(entityId, out var record) || record.IsDead)
             {
                 return null;
             }
@@ -214,23 +238,10 @@ namespace SwarmQueenMultiplayer.Sync
                 Facing = record.Facing,
                 RandomOffset = record.RandomOffset
             };
-            if (record.Kind == EntityKind.Queen)
+            if (record.TryGetHealth(out var health))
             {
-                var queen = entity.GetComponent<QueenUnit>();
-                if (queen != null)
-                {
-                    data.Health = queen.currentHealth;
-                    data.MaxHealth = queen.maxHealth;
-                }
-            }
-            else
-            {
-                var unit = UnitController.Instance?.allUnits.FirstOrDefault(item => item != null && item.unitObject == entity);
-                if (unit != null && unit.state != null)
-                {
-                    data.Health = unit.state.currentHealth;
-                    data.MaxHealth = unit.baseStats.maxHealth;
-                }
+                data.Health = health;
+                data.MaxHealth = record.Queen != null ? record.Queen.maxHealth : record.Unit.baseStats.maxHealth;
             }
             return data;
         }
@@ -266,46 +277,107 @@ namespace SwarmQueenMultiplayer.Sync
             return record.StateVersion;
         }
 
-        internal void QueuePosition(int entityId, Vector3 position)
+        internal bool KnowsClientEntity(int entityId)
         {
-            Pending(entityId).Position = position;
+            return _records.ContainsKey(entityId) || _retiredClientIds.Contains(entityId);
         }
 
-        internal void QueueHealth(int entityId, float health)
+        internal bool HasPendingDeath(int entityId)
         {
-            Pending(entityId).Health = health;
+            return _pendingDeaths.ContainsKey(entityId);
         }
 
-        internal void QueueDeath(int entityId, uint version)
+        internal void DiscardClientEntity(int entityId)
         {
-            var pending = Pending(entityId);
-            pending.IsDead = true;
-            pending.DeathVersion = version;
+            _retiredClientIds.Add(entityId);
+            _pendingUpdates.Remove(entityId);
+            _pendingDeaths.Remove(entityId);
+        }
+
+        internal void ApplyPosition(int entityId, Vector3 position, uint tick)
+        {
+            if (_records.TryGetValue(entityId, out var record))
+            {
+                if (!record.IsDead && IsNewerTick(tick, record.LastSnapshotTick))
+                {
+                    record.LastSnapshotTick = tick;
+                    record.Puppet?.ApplyPosition(position);
+                }
+            }
+            else if (CanQueueUpdate(entityId) && !_pendingDeaths.ContainsKey(entityId))
+            {
+                var pending = Pending(entityId);
+                if (IsNewerTick(tick, pending.SnapshotTick))
+                {
+                    pending.Position = position;
+                    pending.SnapshotTick = tick;
+                }
+            }
+        }
+
+        internal void ApplyHealth(int entityId, float health, uint version)
+        {
+            if (_records.TryGetValue(entityId, out var record))
+            {
+                if (!record.IsDead && version >= record.StateVersion)
+                {
+                    record.StateVersion = version;
+                    record.Puppet?.ApplyHealth(health);
+                }
+            }
+            else if (CanQueueUpdate(entityId) && !_pendingDeaths.ContainsKey(entityId))
+            {
+                var pending = Pending(entityId);
+                if (version >= pending.HealthVersion)
+                {
+                    pending.Health = health;
+                    pending.HealthVersion = version;
+                }
+            }
+        }
+
+        internal bool ApplyDeath(int entityId, uint version)
+        {
+            if (_records.TryGetValue(entityId, out var record))
+            {
+                if (!record.IsDead && version >= record.StateVersion)
+                {
+                    record.IsDead = true;
+                    record.StateVersion = version;
+                    return true;
+                }
+            }
+            else if (CanQueueUpdate(entityId) &&
+                (!_pendingUpdates.TryGetValue(entityId, out var pending) || version >= pending.HealthVersion) &&
+                (!_pendingDeaths.TryGetValue(entityId, out var existing) || version >= existing))
+            {
+                _pendingDeaths[entityId] = version;
+            }
+            return false;
         }
 
         internal void Remove(GameObject entity)
         {
-            if (entity != null && EntityToId.TryGetValue(entity, out var entityId))
+            if (!ReferenceEquals(entity, null) && EntityToId.TryGetValue(entity, out var entityId))
             {
-                EntityToId.Remove(entity);
-                IdToEntity.Remove(entityId);
-                _records.Remove(entityId);
-                _pendingUpdates.Remove(entityId);
+                Remove(entityId, entity);
             }
         }
 
         internal void Update()
         {
-            foreach (var pair in IdToEntity.ToArray())
+            foreach (var pair in IdToEntity)
             {
                 if (pair.Value == null)
                 {
-                    EntityToId.Remove(pair.Value);
-                    IdToEntity.Remove(pair.Key);
-                    _records.Remove(pair.Key);
-                    _pendingUpdates.Remove(pair.Key);
+                    _destroyedEntities.Add(pair.Key);
                 }
             }
+            foreach (var entityId in _destroyedEntities)
+            {
+                Remove(entityId, IdToEntity[entityId]);
+            }
+            _destroyedEntities.Clear();
         }
 
         internal void Clear()
@@ -314,6 +386,9 @@ namespace SwarmQueenMultiplayer.Sync
             EntityToId.Clear();
             _records.Clear();
             _pendingUpdates.Clear();
+            _pendingDeaths.Clear();
+            _retiredClientIds.Clear();
+            _destroyedEntities.Clear();
             _nextEntityId = 1;
         }
 
@@ -333,13 +408,40 @@ namespace SwarmQueenMultiplayer.Sync
             _records[entityId] = record;
         }
 
+        private void Remove(int entityId, GameObject entity)
+        {
+            if (_records.TryGetValue(entityId, out var record) && record.IsClient)
+            {
+                DiscardClientEntity(entityId);
+            }
+            EntityToId.Remove(entity);
+            IdToEntity.Remove(entityId);
+            _records.Remove(entityId);
+        }
+
+        private bool CanQueueUpdate(int entityId)
+        {
+            return entityId > 0 && !_retiredClientIds.Contains(entityId);
+        }
+
+        private static bool IsNewerTick(uint tick, uint? previous)
+        {
+            return !previous.HasValue || unchecked((int)(tick - previous.Value)) > 0;
+        }
+
         private PendingEntityState Pending(int entityId)
         {
             if (!_pendingUpdates.TryGetValue(entityId, out var pending))
             {
                 if (_pendingUpdates.Count >= 2048)
                 {
-                    _pendingUpdates.Remove(_pendingUpdates.Keys.First());
+                    using (var keys = _pendingUpdates.Keys.GetEnumerator())
+                    {
+                        if (keys.MoveNext())
+                        {
+                            _pendingUpdates.Remove(keys.Current);
+                        }
+                    }
                 }
                 pending = new PendingEntityState();
                 _pendingUpdates[entityId] = pending;
@@ -347,32 +449,29 @@ namespace SwarmQueenMultiplayer.Sync
             return pending;
         }
 
-        private void ReplayPending(int entityId, GameObject entity)
+        private void ReplayPending(EntityRecord record)
         {
-            if (!_pendingUpdates.TryGetValue(entityId, out var pending))
-            {
-                return;
-            }
-            var puppet = entity.GetComponent<NetworkPuppet>();
-            if (puppet != null)
+            var entityId = record.EntityId;
+            if (_pendingUpdates.TryGetValue(entityId, out var pending))
             {
                 if (pending.Position.HasValue)
                 {
-                    puppet.ApplyPosition(pending.Position.Value);
+                    record.LastSnapshotTick = pending.SnapshotTick;
+                    record.Puppet.ApplyPosition(pending.Position.Value);
                 }
                 if (pending.Health.HasValue)
                 {
-                    puppet.ApplyHealth(pending.Health.Value);
+                    record.StateVersion = pending.HealthVersion;
+                    record.Puppet.ApplyHealth(pending.Health.Value);
                 }
-                if (pending.IsDead)
-                {
-                    var record = _records[entityId];
-                    record.IsDead = true;
-                    record.StateVersion = System.Math.Max(record.StateVersion, pending.DeathVersion);
-                    puppet.PlayDeath();
-                }
+                _pendingUpdates.Remove(entityId);
             }
-            _pendingUpdates.Remove(entityId);
+            if (_pendingDeaths.TryGetValue(entityId, out var deathVersion))
+            {
+                record.IsDead = true;
+                record.StateVersion = deathVersion;
+                _pendingDeaths.Remove(entityId);
+            }
         }
     }
 }

@@ -19,6 +19,11 @@ namespace SwarmQueenMultiplayer.Core
         internal bool CanProduce(int playerId, CustomUnit unitType, out SpawnRejectionReason reason)
         {
             reason = SpawnRejectionReason.None;
+            if (!System.Enum.IsDefined(typeof(CustomUnit), unitType) || unitType == CustomUnit.None)
+            {
+                reason = SpawnRejectionReason.InvalidUnit;
+                return false;
+            }
             var config = UnitConfigManager.GetConfig(unitType);
             if (config == null || config.GetBaseStats() == null)
             {

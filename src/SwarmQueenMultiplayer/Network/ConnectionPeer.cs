@@ -68,7 +68,7 @@ namespace SwarmQueenMultiplayer.Network
             {
                 throw new InvalidOperationException("Cannot send a reliable game packet before connection.");
             }
-            var sequence = _reliable.NextSequence();
+            var sequence = _reliable.NextSequence;
             var data = PacketWriter.Create(type, DeliveryChannel.Reliable, _sessionId, sequence, 0, writePayload, Core.SessionContext.MatchId);
             _reliable.Track(sequence, data, Now());
             _transport.SendTo(data, _remoteEndPoint);
@@ -90,6 +90,11 @@ namespace SwarmQueenMultiplayer.Network
             {
                 return;
             }
+            if (_transport.ReceiveFailed)
+            {
+                Fail("网络接收已中断，请重新连接。");
+                return;
+            }
             var now = Now();
             if (!_connected)
             {
@@ -99,14 +104,14 @@ namespace SwarmQueenMultiplayer.Network
                 }
                 if (!_isHost && now - _startedAt >= HandshakeTimeout)
                 {
-                    Fail("Handshake timed out.");
+                    Fail("连接超时，请核对房主地址和端口。");
                 }
                 return;
             }
 
             if (now - _lastReceivedAt >= ConnectionTimeout)
             {
-                Fail("Connection timed out.");
+                Fail("连接已超时，请重新加入房间。");
                 return;
             }
             if (now - _lastHeartbeatAt >= HeartbeatInterval)
@@ -126,11 +131,19 @@ namespace SwarmQueenMultiplayer.Network
             {
                 return;
             }
-            if (notifyRemote && _connected)
+            try
             {
-                SendControl(PacketType.Disconnect, writer => PacketWriter.WriteString(writer, reason));
+                if (notifyRemote && _connected)
+                {
+                    var notice = System.Text.Encoding.UTF8.GetByteCount(reason ?? "") <= PacketReader.MaximumStringBytes
+                        ? reason : "对方已结束对战，请查看日志。";
+                    SendControl(PacketType.Disconnect, writer => PacketWriter.WriteString(writer, notice));
+                }
             }
-            Stop();
+            finally
+            {
+                Stop();
+            }
             Disconnected?.Invoke(reason);
         }
 
@@ -193,6 +206,17 @@ namespace SwarmQueenMultiplayer.Network
                     AcceptHandshakeAck(packet);
                     return;
                 }
+                if (!_isHost && !_connected && packet.Channel == DeliveryChannel.Control &&
+                    packet.Type == PacketType.Disconnect && packet.SessionId == 0 && _remoteEndPoint.Equals(datagram.RemoteEndPoint))
+                {
+                    using (var reader = packet.CreateReader())
+                    {
+                        var reason = PacketReader.ReadString(reader);
+                        PacketReader.RequireEnd(reader);
+                        Disconnect(reason, false);
+                    }
+                    return;
+                }
                 if (!_connected || packet.SessionId != _sessionId || !_remoteEndPoint.Equals(datagram.RemoteEndPoint))
                 {
                     return;
@@ -201,8 +225,18 @@ namespace SwarmQueenMultiplayer.Network
                 _lastReceivedAt = Now();
                 if (packet.Channel == DeliveryChannel.Reliable)
                 {
-                    SendControl(PacketType.Ack, null, 0, packet.Sequence);
-                    _reliable.Accept(packet, DeliverMessage);
+                    try
+                    {
+                        if (_reliable.Accept(packet, DeliverMessage) && !_stopped)
+                        {
+                            SendControl(PacketType.Ack, null, 0, packet.Sequence);
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        Diag(exception.ToString());
+                        Fail("对局消息处理失败，请重新建立房间。");
+                    }
                     return;
                 }
                 if (packet.Channel == DeliveryChannel.Unreliable)
@@ -242,8 +276,7 @@ namespace SwarmQueenMultiplayer.Network
                         }
                         break;
                     default:
-                        MessageReceived?.Invoke(packet);
-                        break;
+                        return;
                 }
             }
             catch (Exception exception) when (exception is IOException || exception is ArgumentException || exception is InvalidOperationException)
@@ -258,7 +291,8 @@ namespace SwarmQueenMultiplayer.Network
         }
 
         private void AcceptHandshake(PacketEnvelope packet)
-        {            using (var reader = packet.CreateReader())
+        {
+            using (var reader = packet.CreateReader())
             {
                 var version = PacketReader.ReadString(reader);
                 var nonce = reader.ReadUInt32();
@@ -266,13 +300,13 @@ namespace SwarmQueenMultiplayer.Network
                 if (version != _pluginVersion)
                 {
                     SendTo(PacketWriter.Create(PacketType.Disconnect, DeliveryChannel.Control, 0, 0, 0,
-                        writer => PacketWriter.WriteString(writer, "Plugin version mismatch.")), packet.RemoteEndPoint);
+                        writer => PacketWriter.WriteString(writer, "插件版本不一致，请双方安装同一版本。")), packet.RemoteEndPoint);
                     return;
                 }
                 if (_connected && (!_remoteEndPoint.Equals(packet.RemoteEndPoint) || nonce != _clientNonce))
                 {
                     SendTo(PacketWriter.Create(PacketType.Disconnect, DeliveryChannel.Control, 0, 0, 0,
-                        writer => PacketWriter.WriteString(writer, "Host already has a client.")), packet.RemoteEndPoint);
+                        writer => PacketWriter.WriteString(writer, "房间已满。")), packet.RemoteEndPoint);
                     return;
                 }
                 if (!_connected)

@@ -15,9 +15,12 @@ namespace SwarmQueenMultiplayer.Core
         internal int OwnerId;
         internal int RequestId;
         internal CustomUnit UnitType;
+        internal float Cost;
         internal float TotalSeconds;
         internal float RemainingSeconds;
         internal ProductionEntryState State;
+        internal bool HatchAttached;
+        internal float WorldHatchElapsed;
     }
 
     internal sealed class AuthoritativeProductionQueue
@@ -29,6 +32,9 @@ namespace SwarmQueenMultiplayer.Core
         };
 
         internal event Action<ProductionEntry> WorldHatchRequested;
+        internal event Action<ProductionEntry> WorldHatchTimedOut;
+
+        private const float WorldHatchTimeoutSeconds = 30f;
 
         internal void Add(ProductionEntry entry)
         {
@@ -42,12 +48,9 @@ namespace SwarmQueenMultiplayer.Core
             TickPlayer(2, deltaTime);
         }
 
-        internal void Complete(ProductionEntry entry)
+        internal bool Complete(ProductionEntry entry)
         {
-            if (entry != null && _entries.TryGetValue(entry.OwnerId, out var entries))
-            {
-                entries.Remove(entry);
-            }
+            return IsCurrentWorldHatch(entry) && _entries[entry.OwnerId].Remove(entry);
         }
 
         internal IReadOnlyList<ProductionEntry> ForPlayer(int playerId)
@@ -60,17 +63,13 @@ namespace SwarmQueenMultiplayer.Core
             return _entries[ownerId].Find(item => item.RequestId == requestId);
         }
 
-        internal ProductionEntry MatchWorldHatch(UnitController.UnitData unit)
+        internal bool IsCurrentWorldHatch(ProductionEntry entry)
         {
-            if (unit == null)
+            if (entry == null || !_entries.TryGetValue(entry.OwnerId, out var entries))
             {
-                return null;
+                return false;
             }
-            var ownerId = unit.friendly ? 1 : 2;
-            var entries = _entries[ownerId];
-            return entries.Count > 0 && entries[0].State == ProductionEntryState.WorldHatching && entries[0].UnitType == unit.unitType
-                ? entries[0]
-                : null;
+            return entries.Count > 0 && ReferenceEquals(entries[0], entry) && entry.State == ProductionEntryState.WorldHatching;
         }
 
         internal void Clear()
@@ -90,6 +89,15 @@ namespace SwarmQueenMultiplayer.Core
             if (current.State == ProductionEntryState.Queued)
             {
                 current.State = ProductionEntryState.Producing;
+            }
+            if (current.State == ProductionEntryState.WorldHatching)
+            {
+                current.WorldHatchElapsed += deltaTime;
+                if (current.WorldHatchElapsed >= WorldHatchTimeoutSeconds)
+                {
+                    WorldHatchTimedOut?.Invoke(current);
+                }
+                return;
             }
             if (current.State != ProductionEntryState.Producing)
             {

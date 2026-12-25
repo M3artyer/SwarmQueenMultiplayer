@@ -1,17 +1,27 @@
-.cache/
+# Build output and local tools
+bin/
+obj/
 artifacts/
-**/bin/
-**/obj/
+dist/
+.cache/
 .vs/
+.idea/
 *.user
 *.suo
+__pycache__/
+.simulation-*/
+
+# Game files, packages and diagnostics
+BepInEx/
+MonoBleedingEdge/
+*_Data/
+diag/
+*.dll
+*.exe
+*.pdb
+*.zip
+*.7z
 *.log
 *.tmp
-*.zip
-
-# Local-only historical packages, captures and diagnostics
-/dist/
-/diag/
-
-# The user's duplicate review copy; the canonical plan has no suffix
-/docs/refactor-plan-0.2.0 (2).md
+*.bak
+*.local.*

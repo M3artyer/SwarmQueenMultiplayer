@@ -15,7 +15,7 @@ namespace SwarmQueenMultiplayer.Network
         {
             envelope = null;
             error = null;
-            if (data == null || length < HeaderSize || length > PacketWriter.MaximumPacketSize)
+            if (data == null || length > data.Length || length < HeaderSize || length > PacketWriter.MaximumPacketSize)
             {
                 error = "Invalid datagram length.";
                 return false;
@@ -37,6 +37,22 @@ namespace SwarmQueenMultiplayer.Network
                     if (!Enum.IsDefined(typeof(PacketType), typeValue) || !Enum.IsDefined(typeof(DeliveryChannel), channelValue))
                     {
                         error = "Unknown packet type or channel.";
+                        return false;
+                    }
+
+                    var type = (PacketType)typeValue;
+                    var expectedChannel = DeliveryChannel.Reliable;
+                    if (type <= PacketType.Ack || type == PacketType.Disconnect)
+                    {
+                        expectedChannel = DeliveryChannel.Control;
+                    }
+                    else if (type == PacketType.TransformSnapshot || type == PacketType.ProductionProgress)
+                    {
+                        expectedChannel = DeliveryChannel.Unreliable;
+                    }
+                    if ((DeliveryChannel)channelValue != expectedChannel)
+                    {
+                        error = "Unexpected delivery channel.";
                         return false;
                     }
 

@@ -1,39 +1,36 @@
-using System.Collections.Generic;
-using System.Linq;
 using HarmonyLib;
 using SwarmQueenMultiplayer.Core;
 using SwarmQueenMultiplayer.Sync;
+using UnityEngine;
 
 namespace SwarmQueenMultiplayer.Patches
 {
-    [HarmonyPatch(typeof(SmartBugPool), nameof(SmartBugPool.SpawnBug))]
+    [HarmonyPatch(typeof(SmartBugPool), nameof(SmartBugPool.SpawnBug),
+        new[] { typeof(UnitController.UnitData), typeof(Transform), typeof(bool), typeof(float), typeof(float), typeof(GameObject) })]
     internal static class SmartBugCreationPatch
     {
-        private static bool Prefix(ref HashSet<SmartBug> __state)
+        private static bool Prefix(SmartBugPool __instance, out int __state)
         {
+            __state = -1;
             if (!SessionContext.IsMatchActive)
             {
                 return true;
             }
             if (SessionContext.IsAuthority)
             {
-                __state = new HashSet<SmartBug>(SmartBugPool.Instance.activeBugs);
+                __state = __instance.activeBugs.Count;
                 return true;
             }
             return RemoteSpawnScope.IsActive;
         }
 
-        private static void Postfix(HashSet<SmartBug> __state)
+        private static void Postfix(SmartBugPool __instance, int __state)
         {
-            if (!SessionContext.IsAuthority || !SessionContext.IsMatchActive || __state == null)
+            if (!SessionContext.IsAuthority || !SessionContext.IsMatchActive || __state < 0 || __instance.activeBugs.Count <= __state)
             {
                 return;
             }
-            var bug = SmartBugPool.Instance.activeBugs.FirstOrDefault(item => !__state.Contains(item));
-            if (bug == null)
-            {
-                return;
-            }
+            var bug = __instance.activeBugs[__state];
             var runtime = MultiplayerPlugin.Instance.Runtime;
             if (runtime.Registry.RegisterHostSmartBug(bug, out var entityId) && SessionContext.IsSceneReady)
             {
@@ -42,46 +39,61 @@ namespace SwarmQueenMultiplayer.Patches
         }
     }
 
-    [HarmonyPatch(typeof(SmartBugPool), nameof(SmartBugPool.ReturnBug))]
+    [HarmonyPatch(typeof(SmartBugPool), nameof(SmartBugPool.ReturnBug), new[] { typeof(SmartBug) })]
     internal static class SmartBugRecyclePatch
     {
+        private static void Prefix(SmartBug bug)
+        {
+            if (SessionContext.IsMatchActive && !SessionContext.IsAuthority && bug != null)
+            {
+                bug.GetComponent<NetworkPuppet>()?.RestoreSimulation();
+            }
+        }
+
         private static void Postfix(SmartBug bug)
         {
-            if (SessionContext.IsAuthority && SessionContext.IsMatchActive && bug != null)
+            if (!SessionContext.IsMatchActive || bug == null)
             {
-                MultiplayerPlugin.Instance.Runtime.Combat.BroadcastDeath(bug.gameObject);
+                return;
+            }
+            var runtime = MultiplayerPlugin.Instance.Runtime;
+            if (SessionContext.IsAuthority)
+            {
+                runtime.Combat.BroadcastDeath(bug.gameObject);
+            }
+            else
+            {
+                runtime.Registry.Remove(bug.gameObject);
             }
         }
     }
 
-    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.SpawnProjectile))]
+    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.SpawnProjectile),
+        new[] { typeof(UnitController.UnitData), typeof(Vector3), typeof(AttackConfig), typeof(float), typeof(Vector2) })]
     internal static class ProjectileCreationPatch
     {
-        private static bool Prefix(ref HashSet<ProjectileData> __state)
+        private static bool Prefix(ProjectileController __instance, out int __state)
         {
+            __state = -1;
             if (!SessionContext.IsMatchActive)
             {
                 return true;
             }
             if (SessionContext.IsAuthority)
             {
-                __state = new HashSet<ProjectileData>(ProjectileController.Instance.activeProjectiles);
+                __state = __instance.activeProjectiles.Count;
                 return true;
             }
             return RemoteSpawnScope.IsActive;
         }
 
-        private static void Postfix(UnitController.UnitData attacker, UnityEngine.Vector3 targetPos, AttackConfig attack, float attackerFacing, UnityEngine.Vector2 randomOffset, HashSet<ProjectileData> __state)
+        private static void Postfix(ProjectileController __instance, float attackerFacing, Vector2 randomOffset, int __state)
         {
-            if (!SessionContext.IsAuthority || !SessionContext.IsMatchActive || __state == null)
+            if (!SessionContext.IsAuthority || !SessionContext.IsMatchActive || __state < 0 || __instance.activeProjectiles.Count <= __state)
             {
                 return;
             }
-            var projectile = ProjectileController.Instance.activeProjectiles.FirstOrDefault(item => !__state.Contains(item));
-            if (projectile == null)
-            {
-                return;
-            }
+            var projectile = __instance.activeProjectiles[__state];
             var runtime = MultiplayerPlugin.Instance.Runtime;
             if (runtime.Registry.RegisterHostProjectile(projectile, attackerFacing, randomOffset, out var entityId) && SessionContext.IsSceneReady)
             {
@@ -99,7 +111,7 @@ namespace SwarmQueenMultiplayer.Patches
         }
     }
 
-    [HarmonyPatch(typeof(ProjectileController), "HitTarget")]
+    [HarmonyPatch(typeof(ProjectileController), "HitTarget", new[] { typeof(ProjectileData) })]
     internal static class ProjectileHitAuthorityPatch
     {
         private static bool Prefix()
@@ -108,7 +120,7 @@ namespace SwarmQueenMultiplayer.Patches
         }
     }
 
-    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.RecycleToPool))]
+    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.RecycleToPool), new[] { typeof(ProjectileData) })]
     internal static class ProjectileRecyclePatch
     {
         private static bool Prefix()
@@ -125,7 +137,7 @@ namespace SwarmQueenMultiplayer.Patches
         }
     }
 
-    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.DestroyProjectile))]
+    [HarmonyPatch(typeof(ProjectileController), nameof(ProjectileController.DestroyProjectile), new[] { typeof(GameObject) })]
     internal static class ProjectileDestroyPatch
     {
         private static bool Prefix()
@@ -133,7 +145,7 @@ namespace SwarmQueenMultiplayer.Patches
             return !SessionContext.IsMatchActive || SessionContext.IsAuthority;
         }
 
-        private static void Postfix(UnityEngine.GameObject projectileObj)
+        private static void Postfix(GameObject projectileObj)
         {
             if (SessionContext.IsAuthority && SessionContext.IsMatchActive && projectileObj != null)
             {

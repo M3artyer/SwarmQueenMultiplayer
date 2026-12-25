@@ -1,20 +1,24 @@
+using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using SwarmQueenMultiplayer.Core;
 
 namespace SwarmQueenMultiplayer.Patches
 {
-    [HarmonyPatch(typeof(UnitControl), nameof(UnitControl.SaveCurrentSlotData))]
-    internal static class SaveCurrentSlotDataPatch
+    [HarmonyPatch]
+    internal static class StateIsolationPatch
     {
-        private static bool Prefix()
+        // UnitControl writes both slot data and global settings on scene unload.
+        // Block progression at its source too, before it changes the in-memory slot.
+        private static IEnumerable<MethodBase> TargetMethods()
         {
-            return !SessionContext.IsMultiplayer;
+            yield return AccessTools.Method(typeof(UnitControl), "SaveCurrentSlotData", System.Type.EmptyTypes);
+            yield return AccessTools.Method(typeof(UnitControl), "SaveGlobalSettings", System.Type.EmptyTypes);
+            yield return AccessTools.Method(typeof(UnitControl), "SaveLevelProgress", new[] { typeof(int), typeof(int) });
+            yield return AccessTools.Method(typeof(UnitControl), "UnlockAchievement", new[] { typeof(int) });
+            yield return AccessTools.Method(typeof(EndlessWaveManager), "SaveEndlessData", System.Type.EmptyTypes);
         }
-    }
 
-    [HarmonyPatch(typeof(EndlessWaveManager), nameof(EndlessWaveManager.SaveEndlessData))]
-    internal static class SaveEndlessDataPatch
-    {
         private static bool Prefix()
         {
             return !SessionContext.IsMultiplayer;
